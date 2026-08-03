@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+runtime_root="${LAZYNC_RUNTIME_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+server_bin="$runtime_root/bin/lazync_server"
+config_file="${LAZYNC_CONFIG:-$runtime_root/config/lazync-server.ini}"
+home_dir="$runtime_root/home"
+log_dir="$runtime_root/logs"
+run_dir="$runtime_root/run"
+temp_dir="$runtime_root/tmp"
+pid_file="$run_dir/lazync-server.pid"
+stdin_file="$run_dir/stdin"
+stdout_log="$log_dir/stdout.log"
+stderr_log="$log_dir/stderr.log"
+
+read_pid()
+{
+    local pid
+
+    [[ -f "$pid_file" ]] || return 1
+    IFS= read -r pid < "$pid_file" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s\n' "$pid"
+}
+
+process_is_server()
+{
+    local command_line
+    local pid="$1"
+
+    kill -0 "$pid" 2>/dev/null || return 1
+    command_line="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+
+    case "$command_line" in
+        "$server_bin"|"$server_bin"\ *)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+start_server()
+{
+    local pid
+    local pid_temp
+
+    [[ -x "$server_bin" ]] || {
+        echo "Server binary is missing or not executable: $server_bin" >&2
+        return 1
+    }
+    [[ -f "$config_file" ]] || {
+        echo "Server configuration is missing: $config_file" >&2
+        return 1
+    }
+    command -v nohup >/dev/null 2>&1 || {
+        echo "nohup is required." >&2
+        return 1
+    }
+    command -v setsid >/dev/null 2>&1 || {
+        echo "setsid is required." >&2
+        return 1
+    }
+
+    mkdir -p -- "$home_dir" "$log_dir" "$run_dir" "$temp_dir"
+    chmod 0700 "$home_dir" "$run_dir" "$temp_dir"
+
+    if pid="$(read_pid 2>/dev/null)"; then
+        if process_is_server "$pid"; then
+            echo "Lazync server is already running (PID $pid)."
+            return 0
+        fi
+
+        rm -f -- "$pid_file"
+    fi
+
+    "$server_bin" --config "$config_file" --check-config >/dev/null
+    : > "$stdin_file"
+
+    HOME="$home_dir" TMPDIR="$temp_dir" \
+    nohup setsid "$server_bin" --config "$config_file" \
+        < "$stdin_file" >> "$stdout_log" 2>> "$stderr_log" &
+    pid=$!
+    pid_temp="$pid_file.$pid"
+    printf '%s\n' "$pid" > "$pid_temp"
+    chmod 0600 "$pid_temp"
+    mv -f -- "$pid_temp" "$pid_file"
+
+    sleep 1
+
+    if ! process_is_server "$pid"; then
+        rm -f -- "$pid_file"
+        echo "Lazync server failed to remain running." >&2
+        tail -n 40 "$stderr_log" >&2 || true
+        return 1
+    fi
+
+    echo "Lazync server started (PID $pid)."
+}
+
+stop_server()
+{
+    local attempt
+    local pid
+
+    if ! pid="$(read_pid 2>/dev/null)"; then
+        echo "Lazync server is not running."
+        return 0
+    fi
+
+    if ! process_is_server "$pid"; then
+        echo "Refusing to stop PID $pid because it is not this Lazync server." >&2
+        return 1
+    fi
+
+    kill "$pid"
+
+    for attempt in {1..40}; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rm -f -- "$pid_file"
+            echo "Lazync server stopped."
+            return 0
+        fi
+
+        sleep 0.25
+    done
+
+    echo "Lazync server did not stop within 10 seconds (PID $pid)." >&2
+    return 1
+}
+
+status_server()
+{
+    local pid
+
+    if pid="$(read_pid 2>/dev/null)" && process_is_server "$pid"; then
+        echo "Lazync server is running (PID $pid)."
+        return 0
+    fi
+
+    echo "Lazync server is not running."
+    return 3
+}
+
+case "${1:-}" in
+    start)
+        start_server
+        ;;
+    stop)
+        stop_server
+        ;;
+    restart)
+        stop_server
+        start_server
+        ;;
+    status)
+        status_server
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 2
+        ;;
+esac

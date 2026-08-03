@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-24 -24 1112 326" role="img" aria-label="Lazync">
+  <title>Lazync logo</title>
+  <defs>
+    <linearGradient id="lz-main-gradient" gradientUnits="userSpaceOnUse" x1="18" y1="218" x2="126" y2="0">
+      <stop offset="0" stop-color="#0A82CF"/>
+      <stop offset="1" stop-color="#0A5DC8"/>
+    </linearGradient>
+    <linearGradient id="lz-wave-gradient" gradientUnits="userSpaceOnUse" x1="82" y1="150" x2="240" y2="108">
+      <stop offset="0" stop-color="#1B92DF"/>
+      <stop offset="1" stop-color="#39C5EC"/>
+    </linearGradient>
+    <path id="lz-main" d="M62 0H122L68 166C97 157 116 158 139 170C168 185 191 190 211 178C220 172 227 163 232 154C229 178 218 199 198 213C181 226 162 228 143 223C128 219 117 214 100 214H0Z"/>
+    <path id="lz-wave" d="M82 150C98 132 116 121 135 115C151 110 166 116 181 123C201 133 221 134 240 108C236 128 227 143 215 152C199 164 181 168 163 160C142 151 126 140 106 143C96 144 88 147 82 150Z"/>
+  </defs>
+  <use href="#lz-main" fill="url(#lz-main-gradient)"/>
+  <use href="#lz-wave" fill="url(#lz-wave-gradient)"/>
+  <g transform="translate(267,-65) scale(1.4)"
+     fill="none" stroke="#071F37" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <g><circle cx="50" cy="150" r="38"/><path d="M88 112V188"/></g>
+    <g transform="translate(123,0)"><path d="M12 112H78L12 188H78"/></g>
+    <g transform="translate(235,0)"><path d="M12 112V150A38 38 0 0 0 88 150"/><path d="M88 112V209Q88 233 66 233"/></g>
+    <g transform="translate(357,0)"><path d="M12 188V112"/><path d="M12 150A38 38 0 0 1 88 150V188"/></g>
+    <g transform="translate(477,0)"><path d="M79 126A38 38 0 1 0 79 174"/></g>
+  </g>
+</svg>

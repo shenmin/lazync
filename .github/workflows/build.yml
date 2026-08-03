@@ -1,0 +1,18 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Free Pascal and OpenSSL
+        run: sudo apt-get update && sudo apt-get install -y fpc libssl-dev
+      - name: Build server
+        run: bash ./scripts/build_linux.sh

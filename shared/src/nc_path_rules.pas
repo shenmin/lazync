@@ -1,0 +1,340 @@
+unit nc_path_rules;
+
+{$mode objfpc}{$H+}
+{$codepage utf8}
+
+interface
+
+const
+    nc_max_relative_path_bytes = 2048;
+    nc_max_path_depth = 64;
+    nc_max_path_segment_bytes = 240;
+    nc_max_physical_path_bytes = 3800;
+
+type
+    Tnc_path_status = (
+        nc_path_ok,
+        nc_path_empty,
+        nc_path_absolute,
+        nc_path_parent_ref,
+        nc_path_too_long,
+        nc_path_too_deep,
+        nc_path_segment_too_long,
+        nc_path_invalid_char,
+        nc_path_reserved_name
+    );
+
+function nc_normalize_relative_path(raw_path : string) : string;
+function nc_check_relative_path(raw_path : string; out normalized_path : string; out message : string) : Tnc_path_status;
+function nc_path_status_to_code(status : Tnc_path_status) : string;
+function nc_path_status_to_text(status : Tnc_path_status) : string;
+
+implementation
+
+uses
+    Classes,
+    SysUtils,
+    nc_error_codes;
+
+procedure nc_split_path(path : string; list : TStrings);
+var
+    index : Integer;
+    part : string;
+begin
+    list.Clear;
+    part := '';
+
+    for index := 1 to Length(path) do
+    begin
+        if (path[index] = '/') then
+        begin
+            list.Add(part);
+            part := '';
+        end
+        else
+        begin
+            part := part + path[index];
+        end;
+    end;
+
+    list.Add(part);
+end;
+
+function nc_is_absolute_path(raw_path : string) : Boolean;
+begin
+    result := false;
+
+    if (raw_path = '') then
+    begin
+        exit;
+    end;
+
+    if (raw_path[1] = '/') or (raw_path[1] = '\') then
+    begin
+        result := true;
+        exit;
+    end;
+
+    if (Length(raw_path) >= 2) and (raw_path[2] = ':') then
+    begin
+        result := true;
+        exit;
+    end;
+
+    if (Length(raw_path) >= 2) and
+        (((raw_path[1] = '/') and (raw_path[2] = '/')) or
+        ((raw_path[1] = '\') and (raw_path[2] = '\'))) then
+    begin
+        result := true;
+    end;
+end;
+
+function nc_has_invalid_char(segment : string) : Boolean;
+var
+    index : Integer;
+    value : Byte;
+begin
+    result := false;
+
+    if (segment = '') then
+    begin
+        exit;
+    end;
+
+    for index := 1 to Length(segment) do
+    begin
+        value := Ord(segment[index]);
+
+        if (value < 32) or
+            (segment[index] in ['<', '>', ':', '"', '|', '?', '*']) then
+        begin
+            result := true;
+            exit;
+        end;
+    end;
+
+    if (segment[Length(segment)] = ' ') or (segment[Length(segment)] = '.') then
+    begin
+        result := true;
+    end;
+end;
+
+function nc_is_windows_reserved_name(segment : string) : Boolean;
+var
+    base_name : string;
+    dot_pos : Integer;
+begin
+    base_name := UpperCase(segment);
+    dot_pos := Pos('.', base_name);
+
+    if (dot_pos > 0) then
+    begin
+        base_name := Copy(base_name, 1, dot_pos - 1);
+    end;
+
+    result :=
+        (base_name = 'CON') or
+        (base_name = 'PRN') or
+        (base_name = 'AUX') or
+        (base_name = 'NUL') or
+        (base_name = 'COM1') or
+        (base_name = 'COM2') or
+        (base_name = 'COM3') or
+        (base_name = 'COM4') or
+        (base_name = 'COM5') or
+        (base_name = 'COM6') or
+        (base_name = 'COM7') or
+        (base_name = 'COM8') or
+        (base_name = 'COM9') or
+        (base_name = 'LPT1') or
+        (base_name = 'LPT2') or
+        (base_name = 'LPT3') or
+        (base_name = 'LPT4') or
+        (base_name = 'LPT5') or
+        (base_name = 'LPT6') or
+        (base_name = 'LPT7') or
+        (base_name = 'LPT8') or
+        (base_name = 'LPT9');
+end;
+
+function nc_normalize_relative_path(raw_path : string) : string;
+var
+    index : Integer;
+    part : string;
+    normalized : string;
+    parts : TStringList;
+begin
+    normalized := StringReplace(raw_path, '\', '/', [rfReplaceAll]);
+
+    while (Pos('//', normalized) > 0) do
+    begin
+        normalized := StringReplace(normalized, '//', '/', [rfReplaceAll]);
+    end;
+
+    result := '';
+    parts := TStringList.Create;
+    try
+        nc_split_path(normalized, parts);
+
+        for index := 0 to parts.Count - 1 do
+        begin
+            part := parts[index];
+
+            if (part = '') or (part = '.') then
+            begin
+                continue;
+            end;
+
+            if (result <> '') then
+            begin
+                result := result + '/';
+            end;
+
+            result := result + part;
+        end;
+    finally
+        parts.Free;
+    end;
+end;
+
+function nc_check_relative_path(raw_path : string; out normalized_path : string; out message : string) : Tnc_path_status;
+var
+    depth : Integer;
+    index : Integer;
+    segment : string;
+    parts : TStringList;
+begin
+    normalized_path := '';
+    message := '';
+
+    if (raw_path = '') then
+    begin
+        message := 'Path is empty.';
+        result := nc_path_empty;
+        exit;
+    end;
+
+    if nc_is_absolute_path(raw_path) then
+    begin
+        message := 'Absolute paths are not allowed.';
+        result := nc_path_absolute;
+        exit;
+    end;
+
+    normalized_path := nc_normalize_relative_path(raw_path);
+
+    if (normalized_path = '') then
+    begin
+        message := 'Path is empty after normalization.';
+        result := nc_path_empty;
+        exit;
+    end;
+
+    if (Length(normalized_path) > nc_max_relative_path_bytes) then
+    begin
+        message := Format('Path is longer than %d UTF-8 bytes.', [nc_max_relative_path_bytes]);
+        result := nc_path_too_long;
+        exit;
+    end;
+
+    parts := TStringList.Create;
+    try
+        nc_split_path(normalized_path, parts);
+        depth := parts.Count;
+
+        if (depth > nc_max_path_depth) then
+        begin
+            message := Format('Path depth is greater than %d.', [nc_max_path_depth]);
+            result := nc_path_too_deep;
+            exit;
+        end;
+
+        for index := 0 to parts.Count - 1 do
+        begin
+            segment := parts[index];
+
+            if (segment = '..') then
+            begin
+                message := 'Parent directory references are not allowed.';
+                result := nc_path_parent_ref;
+                exit;
+            end;
+
+            if (Length(segment) > nc_max_path_segment_bytes) then
+            begin
+                message := Format('Path segment is longer than %d UTF-8 bytes.', [nc_max_path_segment_bytes]);
+                result := nc_path_segment_too_long;
+                exit;
+            end;
+
+            if nc_has_invalid_char(segment) then
+            begin
+                message := 'Path contains a Windows-incompatible character or segment ending.';
+                result := nc_path_invalid_char;
+                exit;
+            end;
+
+            if nc_is_windows_reserved_name(segment) then
+            begin
+                message := 'Path segment uses a Windows reserved name.';
+                result := nc_path_reserved_name;
+                exit;
+            end;
+        end;
+    finally
+        parts.Free;
+    end;
+
+    message := 'Path is valid.';
+    result := nc_path_ok;
+end;
+
+function nc_path_status_to_code(status : Tnc_path_status) : string;
+begin
+    case status of
+        nc_path_ok:
+            result := nc_error_ok;
+        nc_path_empty:
+            result := nc_error_path_empty;
+        nc_path_absolute:
+            result := nc_error_path_absolute;
+        nc_path_parent_ref:
+            result := nc_error_path_parent_ref;
+        nc_path_too_long:
+            result := nc_error_path_too_long;
+        nc_path_too_deep:
+            result := nc_error_path_too_deep;
+        nc_path_segment_too_long:
+            result := nc_error_path_segment_too_long;
+        nc_path_invalid_char:
+            result := nc_error_path_invalid_char;
+        nc_path_reserved_name:
+            result := nc_error_path_reserved_name;
+    end;
+end;
+
+function nc_path_status_to_text(status : Tnc_path_status) : string;
+begin
+    case status of
+        nc_path_ok:
+            result := 'OK';
+        nc_path_empty:
+            result := 'Empty path';
+        nc_path_absolute:
+            result := 'Absolute path';
+        nc_path_parent_ref:
+            result := 'Parent directory reference';
+        nc_path_too_long:
+            result := 'Path too long';
+        nc_path_too_deep:
+            result := 'Path too deep';
+        nc_path_segment_too_long:
+            result := 'Path segment too long';
+        nc_path_invalid_char:
+            result := 'Invalid path character';
+        nc_path_reserved_name:
+            result := 'Windows reserved name';
+    end;
+end;
+
+end.
