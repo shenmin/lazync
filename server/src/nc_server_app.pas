@@ -5,8 +5,10 @@ unit nc_server_app;
 interface
 
 uses
+    Classes,
     fphttpserver,
     ssockets,
+    SyncObjs,
     nc_change_journal,
     nc_file_library,
     nc_logger,
@@ -15,18 +17,58 @@ uses
     nc_upload_manager;
 
 type
+    Tnc_stop_query = function : Boolean;
+    Tnc_ready_notifier = function : Boolean of object;
+
+    { Sends responses through the connection socket. FCL-Web binds its own
+      response class to the connection through a unit-private field, so the
+      Lazync connection supplies the socket explicitly. }
+    Tnc_http_response = class(TFPHTTPConnectionResponse)
+    private
+        f_socket : TSocketStream;
+    protected
+        procedure DoSendHeaders(headers : TStrings); override;
+        procedure DoSendContent; override;
+    public
+        property socket : TSocketStream read f_socket write f_socket;
+    end;
+
+    { FCL-Web picks the first free CGI<n>.tmp name for a multipart file
+      without creating it, so two concurrent Web uploads could select and
+      overwrite the same file. It also copies every request body into a
+      second memory stream before it looks at the content type. }
+    Tnc_http_request = class(TFPHTTPConnectionRequest)
+    protected
+        function GetTempUploadFileName(const AName, AFileName : String;
+            ASize : Int64) : String; override;
+        procedure InitPostVars; override;
+    end;
+
+    { Reads and validates the whole HTTP request itself. FCL-Web 3.2.2 trusts
+      Content-Length when copying already buffered bytes, accepts a truncated
+      body as complete, parses Content-Length as a 32-bit integer, and reads the
+      body before routing or authentication. }
     Tnc_limited_http_connection = class(TFPHTTPConnection)
     private
-        f_max_body_bytes : Int64;
+        f_deadline : QWord;
+        f_read_buffer : RawByteString;
+        f_read_count : Integer;
+        f_read_position : Integer;
         f_use_https : Boolean;
         procedure send_rejection(status_code : Integer; status_text : string;
             error_code : string; message : string);
-    protected
-        procedure ReadRequestContent(request : TFPHTTPConnectionRequest); override;
+        procedure drain_after_rejection;
+        procedure apply_read_timeout;
+        function fill_read_buffer : Boolean;
+        function read_header_line(var header_bytes : Integer) : RawByteString;
+        function read_request_head(out content_length : Int64;
+            out expects_continue : Boolean) : TFPHTTPConnectionRequest;
+        procedure read_request_body(request : TFPHTTPConnectionRequest;
+            content_length : Int64);
     public
         constructor create_limited(server_instance : TFPCustomHTTPServer;
-            socket_stream : TSocketStream;
-            max_body_bytes : Int64; use_https : Boolean);
+            socket_stream : TSocketStream; use_https : Boolean);
+        procedure HandleRequest; override;
     end;
 
     Tnc_http_server = class(TFPHTTPServer)
@@ -36,6 +78,7 @@ type
         f_change_journal : Tnc_change_journal;
         f_library : Tnc_file_library;
         f_logger : Tnc_logger;
+        f_ready_notifier : Tnc_ready_notifier;
         f_upload_manager : Tnc_upload_manager;
         f_login_csrf_token : string;
         f_instance_id : string;
@@ -188,13 +231,23 @@ type
         procedure handle_not_found(var response : TFPHTTPConnectionResponse; request_id : string);
     protected
         function CreateConnection(data : TSocketStream) : TFPHTTPConnection; override;
+        function CreateRequest : TFPHTTPConnectionRequest; override;
+        function CreateResponse(
+            request : TFPHTTPConnectionRequest) : TFPHTTPConnectionResponse; override;
     public
         constructor create(config : Tnc_server_config; file_library : Tnc_file_library;
             auth_manager : Tnc_auth_manager; logger : Tnc_logger;
             instance_id : string; change_journal : Tnc_change_journal;
             upload_manager : Tnc_upload_manager); reintroduce;
+        function admit_request_body(request : TFPHTTPConnectionRequest;
+            out limit : Int64) : Boolean;
+        function client_address(request : TFPHTTPConnectionRequest) : string;
+        procedure log_rejected_request(status_code : Integer;
+            remote_address : string; message : string);
         procedure HandleRequest(var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse); override;
+        property ready_notifier : Tnc_ready_notifier
+            read f_ready_notifier write f_ready_notifier;
     end;
 
     Tnc_server_app = class
@@ -206,18 +259,26 @@ type
         f_logger : Tnc_logger;
         f_server : Tnc_http_server;
         f_instance_id : string;
+        f_listener_error : string;
+        f_ready_file : string;
+        f_ready_lock : TCriticalSection;
+        f_stop_query : Tnc_stop_query;
         f_upload_manager : Tnc_upload_manager;
+        function publish_readiness : Boolean;
+        procedure server_accept_idle(sender : TObject);
     public
         constructor create;
         destructor destroy; override;
-        procedure start(config_path : string);
-        procedure write_example_config(config_path : string);
+        procedure start(config_path : string;
+            stop_query : Tnc_stop_query = nil; ready_file : string = '');
+        procedure write_example_config(config_path : string;
+            library_path : string = ''; log_file : string = '';
+            reverse_proxy : Boolean = false);
     end;
 
 implementation
 
 uses
-    Classes,
     fpjson,
     httpdefs,
     jsonparser,
@@ -230,9 +291,26 @@ uses
     nc_server_identity,
     nc_server_security,
     nc_web_pages,
-    nc_version;
+    nc_version,
+    sockets;
+
+const
+    nc_http_read_buffer_bytes = 16384;
+    nc_http_max_line_bytes = 8192;
+    nc_http_max_header_bytes = 65536;
+    nc_http_max_header_count = 64;
+    nc_http_header_timeout_ms = 30000;
+    nc_http_io_timeout_ms = 30000;
+    nc_http_public_body_bytes = 65536;
+    nc_http_authenticated_body_bytes = 1048576;
+    nc_http_body_grace_ms = 60000;
+    nc_http_min_body_bytes_per_second = 1024;
 
 type
+    { Exposes protected FCL-Web members to the Lazync connection reader. }
+    Tnc_http_server_access = class(TFPHTTPServer);
+    Tnc_http_request_access = class(TFPHTTPConnectionRequest);
+
     Tnc_range_stream = class(TStream)
     private
         f_length : Int64;
@@ -399,6 +477,40 @@ begin
 
     range_length := end_offset - start_offset + 1;
     result := true;
+end;
+
+{ Reads the optional key-based paging cursor. An empty value requests the
+  first page; any other value must be a normalized relative path. }
+function nc_listing_after_query(var request : TFPHTTPConnectionRequest;
+    out after_path : string) : Boolean;
+var
+    message : string;
+    normalized_path : string;
+    raw_value : string;
+begin
+    after_path := '';
+    result := request.QueryFields.IndexOfName('after') >= 0;
+
+    if not result then
+    begin
+        exit;
+    end;
+
+    raw_value := request.QueryFields.Values['after'];
+
+    if raw_value = '' then
+    begin
+        exit;
+    end;
+
+    if (nc_check_relative_path(raw_value, normalized_path, message) <>
+        nc_path_ok) or (normalized_path <> raw_value) then
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'The listing cursor is not a valid path.', 400);
+    end;
+
+    after_path := normalized_path;
 end;
 
 function nc_query_int64(var request : TFPHTTPConnectionRequest;
@@ -658,14 +770,654 @@ begin
 end;
 
 
+function nc_socket_address_text(const address : TSockAddr) : string;
+begin
+    if address.sa_family = AF_INET then
+    begin
+        result := NetAddrToStr(address.sin_addr);
+    end
+    else
+    begin
+        result := '';
+    end;
+end;
+
+function nc_is_http_token(value : string) : Boolean;
+var
+    index : Integer;
+begin
+    result := value <> '';
+
+    for index := 1 to Length(value) do
+    begin
+        if not (value[index] in ['A'..'Z', 'a'..'z', '0'..'9', '!', '#',
+            '$', '%', '&', '''', '*', '+', '-', '.', '^', '_', '`', '|',
+            '~']) then
+        begin
+            result := false;
+            exit;
+        end;
+    end;
+end;
+
+function nc_parse_content_length(value : string;
+    out content_length : Int64) : Boolean;
+var
+    index : Integer;
+begin
+    content_length := 0;
+    result := (value <> '') and (Length(value) <= 18);
+
+    if not result then
+    begin
+        exit;
+    end;
+
+    for index := 1 to Length(value) do
+    begin
+        if not (value[index] in ['0'..'9']) then
+        begin
+            result := false;
+            exit;
+        end;
+    end;
+
+    result := TryStrToInt64(value, content_length) and (content_length >= 0);
+end;
+
+function Tnc_http_request.GetTempUploadFileName(const AName,
+    AFileName : String; ASize : Int64) : String;
+var
+    directory : string;
+begin
+    directory := RequestUploadDir;
+
+    if directory = '' then
+    begin
+        directory := GetTempDir;
+    end;
+
+    result := IncludeTrailingPathDelimiter(directory) + nc_make_unique_id +
+        '.tmp';
+end;
+
+{ Only form bodies carry variables; other bodies are read from Content. }
+procedure Tnc_http_request.InitPostVars;
+var
+    content_type : string;
+begin
+    content_type := UpperCase(ContentType);
+
+    if (Pos('MULTIPART/FORM-DATA', content_type) > 0) or
+        (Pos('APPLICATION/X-WWW-FORM-URLENCODED', content_type) > 0) then
+    begin
+        inherited InitPostVars;
+    end;
+end;
+
+procedure Tnc_http_response.DoSendHeaders(headers : TStrings);
+var
+    has_connection : Boolean;
+    header_text : RawByteString;
+    index : Integer;
+begin
+    if not Assigned(f_socket) then
+    begin
+        raise EHTTPServer.Create('The response is not bound to a connection.');
+    end;
+
+    header_text := Format('HTTP/1.1 %3d %s'#13#10, [Code, GetStatusCode(Code)]);
+    has_connection := false;
+
+    for index := 0 to headers.Count - 1 do
+    begin
+        if headers[index] = '' then
+        begin
+            continue;
+        end;
+
+        if SameText(Copy(headers[index], 1, 11), 'Connection:') then
+        begin
+            has_connection := true;
+        end;
+
+        { FCL-Web stores ContentLength as a 32-bit Integer, which wraps for
+          streams of 2 GiB and more; the stream knows its 64-bit size. }
+        if Assigned(ContentStream) and
+            SameText(Copy(headers[index], 1, 15), 'Content-Length:') then
+        begin
+            continue;
+        end;
+
+        header_text := header_text + headers[index] + #13#10;
+    end;
+
+    if Assigned(ContentStream) then
+    begin
+        header_text := header_text + 'Content-Length: ' +
+            IntToStr(ContentStream.Size) + #13#10;
+    end;
+
+    { Each connection serves one request; tell the client not to reuse it. }
+    if not has_connection then
+    begin
+        header_text := header_text + 'Connection: close'#13#10;
+    end;
+
+    header_text := header_text + #13#10;
+    f_socket.WriteBuffer(Pointer(header_text)^, Length(header_text));
+end;
+
+procedure Tnc_http_response.DoSendContent;
+begin
+    if Assigned(ContentStream) then
+    begin
+        f_socket.CopyFrom(ContentStream, 0);
+    end
+    else
+    begin
+        Contents.SaveToStream(f_socket);
+    end;
+end;
+
 constructor Tnc_limited_http_connection.create_limited(
     server_instance : TFPCustomHTTPServer; socket_stream : TSocketStream;
-    max_body_bytes : Int64; use_https : Boolean);
+    use_https : Boolean);
 begin
     inherited Create(server_instance, socket_stream);
-    socket_stream.IOTimeout := 30000;
-    f_max_body_bytes := max_body_bytes;
+    socket_stream.IOTimeout := nc_http_io_timeout_ms;
     f_use_https := use_https;
+    f_deadline := 0;
+    f_read_buffer := '';
+    f_read_count := 0;
+    f_read_position := 0;
+end;
+
+procedure Tnc_limited_http_connection.apply_read_timeout;
+var
+    now_tick : QWord;
+    remaining : QWord;
+begin
+    if f_deadline = 0 then
+    begin
+        Socket.IOTimeout := nc_http_io_timeout_ms;
+        exit;
+    end;
+
+    now_tick := GetTickCount64;
+
+    if now_tick >= f_deadline then
+    begin
+        send_rejection(408, 'Request Timeout', nc_error_request_timeout,
+            'The request headers were not received in time.');
+    end;
+
+    remaining := f_deadline - now_tick;
+
+    if remaining > nc_http_io_timeout_ms then
+    begin
+        remaining := nc_http_io_timeout_ms;
+    end;
+
+    if remaining < 100 then
+    begin
+        remaining := 100;
+    end;
+
+    Socket.IOTimeout := remaining;
+end;
+
+function Tnc_limited_http_connection.fill_read_buffer : Boolean;
+var
+    read_count : Integer;
+begin
+    apply_read_timeout;
+
+    if Length(f_read_buffer) < nc_http_read_buffer_bytes then
+    begin
+        SetLength(f_read_buffer, nc_http_read_buffer_bytes);
+    end;
+
+    read_count := Socket.Read(f_read_buffer[1], nc_http_read_buffer_bytes);
+
+    if read_count < 0 then
+    begin
+        if (f_deadline <> 0) and (GetTickCount64 >= f_deadline) then
+        begin
+            send_rejection(408, 'Request Timeout', nc_error_request_timeout,
+                'The request headers were not received in time.');
+        end;
+
+        raise EHTTPServer.Create('Unable to read from the client connection.');
+    end;
+
+    f_read_count := read_count;
+    f_read_position := 0;
+    result := read_count > 0;
+end;
+
+function Tnc_limited_http_connection.read_header_line(
+    var header_bytes : Integer) : RawByteString;
+var
+    chunk_length : Integer;
+    index : Integer;
+    line_feed_index : Integer;
+    start_index : Integer;
+begin
+    result := '';
+
+    while true do
+    begin
+        if f_read_position >= f_read_count then
+        begin
+            if not fill_read_buffer then
+            begin
+                raise EHTTPServer.Create(
+                    'The client closed the connection before completing its headers.');
+            end;
+        end;
+
+        start_index := f_read_position + 1;
+        line_feed_index := 0;
+
+        for index := start_index to f_read_count do
+        begin
+            if f_read_buffer[index] = #10 then
+            begin
+                line_feed_index := index;
+                break;
+            end;
+        end;
+
+        if line_feed_index = 0 then
+        begin
+            chunk_length := f_read_count - f_read_position;
+        end
+        else
+        begin
+            chunk_length := line_feed_index - start_index;
+        end;
+
+        if (Length(result) + chunk_length > nc_http_max_line_bytes) or
+            (header_bytes + chunk_length + 1 > nc_http_max_header_bytes) then
+        begin
+            send_rejection(431, 'Request Header Fields Too Large',
+                nc_error_header_too_large,
+                'The request line or headers are too large.');
+        end;
+
+        result := result + Copy(f_read_buffer, start_index, chunk_length);
+        Inc(header_bytes, chunk_length);
+
+        if line_feed_index = 0 then
+        begin
+            f_read_position := f_read_count;
+            continue;
+        end;
+
+        Inc(header_bytes);
+        f_read_position := line_feed_index;
+        break;
+    end;
+
+    if (Length(result) > 0) and (result[Length(result)] = #13) then
+    begin
+        SetLength(result, Length(result) - 1);
+    end;
+
+    for index := 1 to Length(result) do
+    begin
+        if (result[index] in [#0, #10, #13]) then
+        begin
+            send_rejection(400, 'Bad Request', nc_error_bad_request,
+                'The request headers contain invalid characters.');
+        end;
+    end;
+end;
+
+function Tnc_limited_http_connection.read_request_head(
+    out content_length : Int64;
+    out expects_continue : Boolean) : TFPHTTPConnectionRequest;
+var
+    content_length_text : string;
+    forwarded_for : string;
+    header_bytes : Integer;
+    header_count : Integer;
+    line : string;
+    method : string;
+    name : string;
+    path_info : string;
+    protocol : string;
+    query_position : Integer;
+    separator_position : Integer;
+    target : string;
+    value : string;
+begin
+    content_length := 0;
+    expects_continue := false;
+    content_length_text := '';
+    forwarded_for := '';
+    header_bytes := 0;
+    header_count := 0;
+    f_deadline := GetTickCount64 + nc_http_header_timeout_ms;
+    line := read_header_line(header_bytes);
+
+    { RFC 9112 allows one empty line before the request line. }
+    if line = '' then
+    begin
+        line := read_header_line(header_bytes);
+    end;
+
+    separator_position := Pos(' ', line);
+    method := Copy(line, 1, separator_position - 1);
+    Delete(line, 1, separator_position);
+    separator_position := Pos(' ', line);
+    target := Copy(line, 1, separator_position - 1);
+    protocol := Copy(line, separator_position + 1, MaxInt);
+
+    if (separator_position <= 0) or (Length(method) > 16) or
+        (not nc_is_http_token(method)) or (target = '') or
+        (target[1] <> '/') or (Pos(' ', protocol) > 0) or
+        ((protocol <> 'HTTP/1.1') and (protocol <> 'HTTP/1.0')) then
+    begin
+        send_rejection(400, 'Bad Request', nc_error_bad_request,
+            'The HTTP request line is invalid.');
+    end;
+
+    path_info := target;
+    query_position := Pos('?', path_info);
+
+    if query_position > 0 then
+    begin
+        path_info := Copy(path_info, 1, query_position - 1);
+    end;
+
+    if path_info = '/' then
+    begin
+        path_info := '';
+    end;
+
+    result := Tnc_http_server_access(Server).CreateRequest;
+    try
+        Tnc_http_server_access(Server).InitRequest(result);
+        result.Method := method;
+        result.URL := target;
+        result.PathInfo := path_info;
+        result.ProtocolVersion := Copy(protocol, 6, MaxInt);
+
+        while true do
+        begin
+            line := read_header_line(header_bytes);
+
+            if line = '' then
+            begin
+                break;
+            end;
+
+            Inc(header_count);
+
+            if header_count > nc_http_max_header_count then
+            begin
+                send_rejection(431, 'Request Header Fields Too Large',
+                    nc_error_header_too_large,
+                    'The request contains too many headers.');
+            end;
+
+            separator_position := Pos(':', line);
+
+            if (line[1] in [' ', #9]) or (separator_position <= 1) then
+            begin
+                send_rejection(400, 'Bad Request', nc_error_bad_request,
+                    'A request header is malformed.');
+            end;
+
+            name := Copy(line, 1, separator_position - 1);
+            value := Trim(Copy(line, separator_position + 1, MaxInt));
+
+            if not nc_is_http_token(name) then
+            begin
+                send_rejection(400, 'Bad Request', nc_error_bad_request,
+                    'A request header name is invalid.');
+            end;
+
+            if SameText(name, 'Content-Length') then
+            begin
+                if (content_length_text <> '') and
+                    (content_length_text <> value) then
+                begin
+                    send_rejection(400, 'Bad Request', nc_error_bad_request,
+                        'Conflicting Content-Length headers were sent.');
+                end;
+
+                content_length_text := value;
+            end
+            else if SameText(name, 'Transfer-Encoding') then
+            begin
+                { Rejected while reading: a later header line with the same
+                  name and an empty value would remove it from FCL-Web's
+                  header list before any later check could see it. }
+                send_rejection(400, 'Bad Request', nc_error_bad_request,
+                    'Transfer-Encoding requests are not supported.');
+            end
+            else if SameText(name, 'X-Forwarded-For') then
+            begin
+                { RFC 9110: repeated field lines form one list. }
+                if (forwarded_for <> '') and (value <> '') then
+                begin
+                    forwarded_for := forwarded_for + ', ' + value;
+                end
+                else if value <> '' then
+                begin
+                    forwarded_for := value;
+                end;
+
+                value := forwarded_for;
+            end
+            else if SameText(name, 'Expect') then
+            begin
+                if not SameText(value, '100-continue') then
+                begin
+                    send_rejection(417, 'Expectation Failed',
+                        nc_error_bad_request,
+                        'Only the 100-continue expectation is supported.');
+                end;
+
+                expects_continue := protocol = 'HTTP/1.1';
+            end;
+
+            result.SetFieldByName(name, value);
+        end;
+
+        if (content_length_text <> '') and
+            (not nc_parse_content_length(content_length_text,
+            content_length)) then
+        begin
+            send_rejection(400, 'Bad Request', nc_error_bad_request,
+                'Content-Length must be a non-negative decimal integer.');
+        end;
+
+        result.RemoteAddress := nc_socket_address_text(Socket.RemoteAddress);
+        result.ServerPort := Tnc_http_server(Server).Port;
+    except
+        result.Free;
+        raise;
+    end;
+
+    f_deadline := 0;
+end;
+
+procedure Tnc_limited_http_connection.read_request_body(
+    request : TFPHTTPConnectionRequest; content_length : Int64);
+var
+    available : Integer;
+    body : string;
+    copy_count : Int64;
+    elapsed : QWord;
+    read_count : Integer;
+    read_request : Int64;
+    received : Int64;
+    started : QWord;
+begin
+    body := '';
+
+    if content_length > 0 then
+    begin
+        SetLength(body, content_length);
+        received := 0;
+        available := f_read_count - f_read_position;
+
+        if available > 0 then
+        begin
+            copy_count := available;
+
+            if copy_count > content_length then
+            begin
+                copy_count := content_length;
+            end;
+
+            Move(f_read_buffer[f_read_position + 1], body[1], copy_count);
+            Inc(f_read_position, copy_count);
+            received := copy_count;
+        end;
+
+        started := GetTickCount64;
+        Socket.IOTimeout := nc_http_io_timeout_ms;
+
+        while received < content_length do
+        begin
+            elapsed := GetTickCount64 - started;
+
+            if (elapsed > nc_http_body_grace_ms) and
+                ((received * 1000) div Int64(elapsed) <
+                nc_http_min_body_bytes_per_second) then
+            begin
+                send_rejection(408, 'Request Timeout',
+                    nc_error_request_timeout,
+                    'The request body is arriving too slowly.');
+            end;
+
+            read_request := content_length - received;
+
+            if read_request > 1048576 then
+            begin
+                read_request := 1048576;
+            end;
+
+            read_count := Socket.Read(body[received + 1], read_request);
+
+            if read_count < 0 then
+            begin
+                raise EHTTPServer.Create(
+                    'Unable to read the request body from the client connection.');
+            end;
+
+            if read_count = 0 then
+            begin
+                send_rejection(400, 'Bad Request', nc_error_bad_request,
+                    'The request body ended before Content-Length bytes were received.');
+            end;
+
+            Inc(received, read_count);
+        end;
+    end;
+
+    request.SetFieldByName('Content-Length', IntToStr(Length(body)));
+    Tnc_http_request_access(request).InitContent(body);
+end;
+
+procedure Tnc_limited_http_connection.HandleRequest;
+var
+    body_limit : Int64;
+    body_skipped : Boolean;
+    content_length : Int64;
+    continue_text : RawByteString;
+    expects_continue : Boolean;
+    http_server : Tnc_http_server;
+    request : TFPHTTPConnectionRequest;
+    response : TFPHTTPConnectionResponse;
+begin
+    request := nil;
+    response := nil;
+    try
+        try
+            SetupSocket;
+            http_server := Tnc_http_server(Server);
+            request := read_request_head(content_length, expects_continue);
+
+            if Trim(request.GetFieldByName('Transfer-Encoding')) <> '' then
+            begin
+                send_rejection(400, 'Bad Request', nc_error_bad_request,
+                    'Transfer-Encoding requests are not supported.');
+            end;
+
+            if not http_server.Active then
+            begin
+                send_rejection(503, 'Service Unavailable',
+                    nc_error_service_unavailable, 'The server is stopping.');
+            end;
+
+            body_skipped := false;
+
+            if http_server.admit_request_body(request, body_limit) then
+            begin
+                if content_length > body_limit then
+                begin
+                    send_rejection(413, 'Payload Too Large',
+                        nc_error_payload_too_large,
+                        'Request body exceeds the configured limit.');
+                end;
+
+                if expects_continue and (content_length > 0) then
+                begin
+                    continue_text := 'HTTP/1.1 100 Continue'#13#10#13#10;
+                    Socket.WriteBuffer(Pointer(continue_text)^,
+                        Length(continue_text));
+                end;
+
+                read_request_body(request, content_length);
+            end
+            else
+            begin
+                { Credentials are checked before any body is accepted; the
+                  route handler returns its usual authentication failure. }
+                read_request_body(request, 0);
+                body_skipped := content_length > 0;
+            end;
+
+            Tnc_http_request_access(request).InitRequestVars;
+            response := http_server.CreateResponse(request);
+            Tnc_http_server_access(Server).InitResponse(response);
+            Tnc_http_response(response).socket := Socket;
+            http_server.HandleRequest(request, response);
+
+            if not response.ContentSent then
+            begin
+                response.SendContent;
+            end;
+
+            if body_skipped then
+            begin
+                try
+                    drain_after_rejection;
+                except
+                    { The response has already been sent. }
+                end;
+            end;
+        finally
+            if Assigned(request) then
+            begin
+                Tnc_http_request_access(request).DeleteTempUploadedFiles;
+            end;
+
+            response.Free;
+            request.Free;
+        end;
+    except
+        on err : Exception do
+        begin
+            HandleRequestError(err);
+        end;
+    end;
 end;
 
 procedure Tnc_limited_http_connection.send_rejection(status_code : Integer;
@@ -675,6 +1427,8 @@ var
     header : RawByteString;
     request_id : string;
 begin
+    Tnc_http_server(Server).log_rejected_request(status_code,
+        nc_socket_address_text(Socket.RemoteAddress), message);
     request_id := nc_make_unique_id;
     body := '{"ok":false,"code":"' + error_code + '","message":"' +
         message + '","request_id":"' + request_id + '"}';
@@ -693,26 +1447,45 @@ begin
     end;
 
     header := header + #13#10 + body;
-    Socket.WriteBuffer(Pointer(header)^, Length(header));
+
+    try
+        Socket.WriteBuffer(Pointer(header)^, Length(header));
+        drain_after_rejection;
+    except
+        { The client may already have closed the connection. }
+    end;
+
     raise EHTTPServer.CreateHelp(message, status_code);
 end;
 
-procedure Tnc_limited_http_connection.ReadRequestContent(
-    request : TFPHTTPConnectionRequest);
+procedure Tnc_limited_http_connection.drain_after_rejection;
+const
+    shut_write = 1;
+var
+    buffer : array[0..4095] of Byte;
+    deadline : QWord;
+    read_count : Integer;
+    total : Int64;
 begin
-    if Trim(request.GetFieldByName('Transfer-Encoding')) <> '' then
-    begin
-        send_rejection(400, 'Bad Request', nc_error_bad_request,
-            'Transfer-Encoding requests are not supported.');
-    end;
+    { Closing a socket with unread input makes the peer's stack send a reset,
+      which can discard the rejection before the client reads it. Finish the
+      send side and discard a bounded amount of remaining input first. }
+    fpShutdown(Socket.Handle, shut_write);
+    Socket.IOTimeout := 250;
+    deadline := GetTickCount64 + 1000;
+    total := 0;
 
-    if request.ContentLength > f_max_body_bytes then
+    while (GetTickCount64 < deadline) and (total < 1048576) do
     begin
-        send_rejection(413, 'Payload Too Large', nc_error_payload_too_large,
-            'Request body exceeds the configured limit.');
-    end;
+        read_count := Socket.Read(buffer, SizeOf(buffer));
 
-    inherited ReadRequestContent(request);
+        if read_count <= 0 then
+        begin
+            break;
+        end;
+
+        Inc(total, read_count);
+    end;
 end;
 
 constructor Tnc_http_server.create(config : Tnc_server_config;
@@ -729,6 +1502,7 @@ begin
     f_instance_id := instance_id;
     f_change_journal := change_journal;
     f_upload_manager := upload_manager;
+    f_ready_notifier := nil;
     f_login_csrf_token := nc_new_csrf_token;
     OnAllowConnect := @allow_connection;
 end;
@@ -740,18 +1514,240 @@ begin
 end;
 
 function Tnc_http_server.CreateConnection(data : TSocketStream) : TFPHTTPConnection;
-var
-    max_body_bytes : Int64;
 begin
-    max_body_bytes := f_config.max_upload_bytes;
+    result := Tnc_limited_http_connection.create_limited(self, data,
+        f_config.use_https);
+end;
 
-    if f_config.max_chunk_bytes > max_body_bytes then
+function Tnc_http_server.CreateRequest : TFPHTTPConnectionRequest;
+begin
+    result := Tnc_http_request.Create;
+end;
+
+function Tnc_http_server.CreateResponse(
+    request : TFPHTTPConnectionRequest) : TFPHTTPConnectionResponse;
+begin
+    result := Tnc_http_response.Create(request);
+end;
+
+function Tnc_http_server.admit_request_body(
+    request : TFPHTTPConnectionRequest; out limit : Int64) : Boolean;
+var
+    authenticated : Boolean;
+    context : Tnc_auth_context;
+    method : string;
+    path : string;
+    session_token : string;
+begin
+    path := request_path(request.URL);
+    method := UpperCase(request.Method);
+    limit := 0;
+
+    if (path = '/api/v1/health') or (path = '/api/v1/auth/login') or
+        (path = '/api/v1/auth/device/refresh') or
+        (path = '/api/v1/auth/device/revoke') or (path = '/web/login') or
+        (path = '/web/lazync.js') then
     begin
-        max_body_bytes := f_config.max_chunk_bytes;
+        limit := nc_http_public_body_bytes;
+        result := true;
+        exit;
     end;
 
-    result := Tnc_limited_http_connection.create_limited(self, data,
-        max_body_bytes, f_config.use_https);
+    if Copy(path, 1, 8) = '/api/v1/' then
+    begin
+        authenticated := nc_extract_bearer_token(request.Authorization,
+            session_token) and f_auth.authenticate(session_token, context);
+    end
+    else
+    begin
+        authenticated := f_auth.authenticate(request_session_token(request),
+            context);
+    end;
+
+    if not authenticated then
+    begin
+        result := false;
+        exit;
+    end;
+
+    if (path = '/api/v1/uploads/chunk') and (method = 'PUT') then
+    begin
+        limit := f_config.max_chunk_bytes;
+    end
+    else if ((path = '/api/v1/files/content') and (method = 'PUT')) or
+        ((path = '/web/files/upload') and (method = 'POST')) then
+    begin
+        limit := f_config.max_upload_bytes;
+    end
+    else
+    begin
+        limit := nc_http_authenticated_body_bytes;
+    end;
+
+    result := true;
+end;
+
+function nc_ipv6_address_valid(value : string) : Boolean;
+var
+    colon_count : Integer;
+    index : Integer;
+begin
+    result := false;
+    colon_count := 0;
+
+    if (Length(value) < 2) or (Length(value) > 45) then
+    begin
+        exit;
+    end;
+
+    for index := 1 to Length(value) do
+    begin
+        if value[index] = ':' then
+        begin
+            Inc(colon_count);
+        end
+        else if not (value[index] in ['0'..'9', 'a'..'f', 'A'..'F',
+            '.']) then
+        begin
+            exit;
+        end;
+    end;
+
+    result := (colon_count >= 2) and (colon_count <= 7) and
+        (Pos(':::', value) = 0) and
+        (Pos('::', Copy(value, Pos('::', value) + 2, MaxInt)) = 0);
+end;
+
+function nc_port_text_valid(value : string) : Boolean;
+var
+    index : Integer;
+begin
+    result := (Length(value) >= 1) and (Length(value) <= 5);
+
+    for index := 1 to Length(value) do
+    begin
+        if not (value[index] in ['0'..'9']) then
+        begin
+            result := false;
+            exit;
+        end;
+    end;
+end;
+
+{ Returns the address of one X-Forwarded-For entry. Some proxies append the
+  client port ("203.0.113.5:54321", "[2001:db8::1]:443"); it is removed so
+  that every connection from one address counts against the same limit. }
+function nc_forwarded_address(value : string; out address : string) : Boolean;
+var
+    closing_position : Integer;
+    colon_position : Integer;
+begin
+    result := false;
+    address := '';
+    value := Trim(value);
+
+    if (value <> '') and (value[1] = '[') then
+    begin
+        closing_position := Pos(']', value);
+
+        if closing_position = 0 then
+        begin
+            exit;
+        end;
+
+        address := Copy(value, 2, closing_position - 2);
+        value := Copy(value, closing_position + 1, MaxInt);
+
+        if (value <> '') and ((value[1] <> ':') or
+            (not nc_port_text_valid(Copy(value, 2, MaxInt)))) then
+        begin
+            exit;
+        end;
+
+        result := nc_ipv6_address_valid(address);
+    end
+    else if Pos(':', value) = 0 then
+    begin
+        address := value;
+        result := nc_ipv4_address_valid(address);
+    end
+    else
+    begin
+        colon_position := Pos(':', value);
+
+        if (Pos(':', Copy(value, colon_position + 1, MaxInt)) = 0) and
+            (Pos('.', value) > 0) then
+        begin
+            address := Copy(value, 1, colon_position - 1);
+            result := nc_ipv4_address_valid(address) and
+                nc_port_text_valid(Copy(value, colon_position + 1, MaxInt));
+        end
+        else
+        begin
+            address := value;
+            result := nc_ipv6_address_valid(address);
+        end;
+    end;
+
+    if result then
+    begin
+        address := LowerCase(address);
+    end;
+end;
+
+{ Returns the address used for rate limiting. Behind a configured reverse
+  proxy, X-Forwarded-For is read from the right and the first address that is
+  not itself a trusted proxy is the client. Entries further left are supplied
+  by the client and are never trusted. }
+function Tnc_http_server.client_address(
+    request : TFPHTTPConnectionRequest) : string;
+var
+    candidate : string;
+    entry_end : Integer;
+    forwarded_for : string;
+begin
+    result := request.RemoteAddress;
+
+    if not f_config.is_trusted_proxy(result) then
+    begin
+        exit;
+    end;
+
+    { Split by hand: TStringList.DelimitedText treats '"' as a quote, so a
+      client could hide the entries that the proxy appended. }
+    forwarded_for := request.GetFieldByName('X-Forwarded-For');
+
+    while Trim(forwarded_for) <> '' do
+    begin
+        entry_end := Length(forwarded_for);
+
+        while (entry_end > 0) and (forwarded_for[entry_end] <> ',') do
+        begin
+            Dec(entry_end);
+        end;
+
+        if not nc_forwarded_address(Copy(forwarded_for, entry_end + 1,
+            MaxInt), candidate) then
+        begin
+            exit;
+        end;
+
+        result := candidate;
+
+        if not f_config.is_trusted_proxy(candidate) then
+        begin
+            exit;
+        end;
+
+        forwarded_for := Copy(forwarded_for, 1, entry_end - 1);
+    end;
+end;
+
+procedure Tnc_http_server.log_rejected_request(status_code : Integer;
+    remote_address : string; message : string);
+begin
+    f_logger.warn(Format('Rejected HTTP request from %s with %d: %s',
+        [remote_address, status_code, message]));
 end;
 
 procedure Tnc_http_server.apply_security_headers(var response : TFPHTTPConnectionResponse);
@@ -1120,7 +2116,10 @@ begin
         json.Add('status', 'ok');
         json.Add('app', nc_app_name);
         json.Add('version', nc_version_text);
+        json.Add('build_commit', nc_build_commit);
+        json.Add('build_dirty', nc_build_dirty);
         json.Add('protocol_version', nc_protocol_version);
+        json.Add('storage_schema_version', nc_storage_schema_version);
         json.Add('instance_id', f_instance_id);
         send_json(response, 200, json.AsJSON);
     finally
@@ -1177,7 +2176,7 @@ begin
         username := login_json.Get('username', '');
         password := login_json.Get('password', '');
         login_status := f_auth.login(username, password,
-            request.RemoteAddress, session_token, context);
+            client_address(request), session_token, context);
 
         if login_status = nc_login_rate_limited then
         begin
@@ -1318,6 +2317,7 @@ procedure Tnc_http_server.handle_device_refresh(
     var request : TFPHTTPConnectionRequest;
     var response : TFPHTTPConnectionResponse; request_id : string);
 var
+    device_status : Tnc_login_status;
     context : Tnc_auth_context;
     data : TJSONData;
     device_id : string;
@@ -1363,8 +2363,19 @@ begin
         device_id := device_json.Get('device_id', '');
         device_token := device_json.Get('device_token', '');
 
-        if not f_auth.refresh_device(device_id, device_token,
-            session_token, context) then
+        device_status := f_auth.refresh_device(device_id, device_token,
+            client_address(request), session_token, context);
+
+        if device_status = nc_login_rate_limited then
+        begin
+            response.CustomHeaders.Values['Retry-After'] := '300';
+            send_error(response, 429, nc_error_rate_limited,
+                'Too many failed device credential attempts. Try again later.',
+                request_id);
+            exit;
+        end;
+
+        if device_status <> nc_login_success then
         begin
             send_error(response, 401, nc_error_unauthorized,
                 'The device credential is invalid or revoked.', request_id);
@@ -1397,6 +2408,7 @@ procedure Tnc_http_server.handle_device_revoke(
     var request : TFPHTTPConnectionRequest;
     var response : TFPHTTPConnectionResponse; request_id : string);
 var
+    device_status : Tnc_login_status;
     data : TJSONData;
     device_id : string;
     device_json : TJSONObject;
@@ -1440,7 +2452,19 @@ begin
         device_id := device_json.Get('device_id', '');
         device_token := device_json.Get('device_token', '');
 
-        if not f_auth.revoke_device(device_id, device_token) then
+        device_status := f_auth.revoke_device(device_id, device_token,
+            client_address(request));
+
+        if device_status = nc_login_rate_limited then
+        begin
+            response.CustomHeaders.Values['Retry-After'] := '300';
+            send_error(response, 429, nc_error_rate_limited,
+                'Too many failed device credential attempts. Try again later.',
+                request_id);
+            exit;
+        end;
+
+        if device_status <> nc_login_success then
         begin
             send_error(response, 401, nc_error_unauthorized,
                 'The device credential is invalid.', request_id);
@@ -1804,17 +2828,21 @@ procedure Tnc_http_server.handle_files_list(var request : TFPHTTPConnectionReque
     var response : TFPHTTPConnectionResponse; request_id : string;
     const context : Tnc_auth_context);
 var
+    after_path : string;
     entries : Tnc_file_entries;
     file_item : TJSONObject;
     files_json : TJSONArray;
+    has_more : Boolean;
     include_hash : Boolean;
     index : Integer;
     json : TJSONObject;
     limit : Integer;
+    next_after : string;
     offset : Integer;
     read_roots : TStringList;
     read_roots_json : TJSONArray;
     total_count : Integer;
+    use_after : Boolean;
 begin
     if (UpperCase(request.Method) <> 'GET') then
     begin
@@ -1826,14 +2854,26 @@ begin
     limit := nc_query_integer(request, 'limit', 200, 1, 1000);
     include_hash := (request.QueryFields.Values['include_hash'] = '1') or
         SameText(request.QueryFields.Values['include_hash'], 'true');
+    use_after := nc_listing_after_query(request, after_path);
     read_roots := TStringList.Create;
     read_roots_json := TJSONArray.Create;
     files_json := TJSONArray.Create;
     json := TJSONObject.Create;
     try
         nc_auth_read_roots(context, read_roots);
-        entries := f_library.list_file_entries_filtered(offset, limit,
-            f_config.max_list_entries, include_hash, read_roots, total_count);
+
+        if use_after then
+        begin
+            entries := f_library.list_file_entries_after(after_path, limit,
+                f_config.max_list_entries, include_hash, read_roots,
+                total_count, next_after, has_more);
+        end
+        else
+        begin
+            entries := f_library.list_file_entries_filtered(offset, limit,
+                f_config.max_list_entries, include_hash, read_roots,
+                total_count);
+        end;
 
         for index := 0 to read_roots.Count - 1 do
         begin
@@ -1856,7 +2896,18 @@ begin
         end;
 
         json.Add('ok', true);
-        json.Add('offset', offset);
+
+        if use_after then
+        begin
+            json.Add('after', after_path);
+            json.Add('next_after', next_after);
+            json.Add('has_more', has_more);
+        end
+        else
+        begin
+            json.Add('offset', offset);
+        end;
+
         json.Add('limit', limit);
         json.Add('total', total_count);
         json.Add('sync_scope_version', 1);
@@ -1878,15 +2929,19 @@ procedure Tnc_http_server.handle_directories_list(
     var response : TFPHTTPConnectionResponse; request_id : string;
     const context : Tnc_auth_context);
 var
+    after_path : string;
     directories : Tnc_directory_entries;
     directories_json : TJSONArray;
     directory_item : TJSONObject;
+    has_more : Boolean;
     index : Integer;
     json : TJSONObject;
     limit : Integer;
+    next_after : string;
     offset : Integer;
     read_roots : TStringList;
     total_count : Integer;
+    use_after : Boolean;
 begin
     if UpperCase(request.Method) <> 'GET' then
     begin
@@ -1896,11 +2951,22 @@ begin
 
     offset := nc_query_integer(request, 'offset', 0, 0, MaxInt);
     limit := nc_query_integer(request, 'limit', 200, 1, 1000);
+    use_after := nc_listing_after_query(request, after_path);
     read_roots := TStringList.Create;
     try
         nc_auth_read_roots(context, read_roots);
-        directories := f_library.list_directory_entries_filtered(offset,
-            limit, f_config.max_list_entries, read_roots, total_count);
+
+        if use_after then
+        begin
+            directories := f_library.list_directory_entries_after(after_path,
+                limit, f_config.max_list_entries, read_roots, total_count,
+                next_after, has_more);
+        end
+        else
+        begin
+            directories := f_library.list_directory_entries_filtered(offset,
+                limit, f_config.max_list_entries, read_roots, total_count);
+        end;
     finally
         read_roots.Free;
     end;
@@ -1917,7 +2983,18 @@ begin
         end;
 
         json.Add('ok', true);
-        json.Add('offset', offset);
+
+        if use_after then
+        begin
+            json.Add('after', after_path);
+            json.Add('next_after', next_after);
+            json.Add('has_more', has_more);
+        end
+        else
+        begin
+            json.Add('offset', offset);
+        end;
+
         json.Add('limit', limit);
         json.Add('total', total_count);
         json.Add('directories', directories_json);
@@ -2062,7 +3139,7 @@ begin
         stream := f_library.open_live_file(normalized_path);
         range_stream := nil;
         try
-            content_hash := nc_sha256_stream(stream);
+            content_hash := f_library.stream_hash(normalized_path, stream);
             content_size := stream.Size;
             stream.Position := 0;
             raw_if_match := Trim(request.GetFieldByName('If-Match'));
@@ -2249,7 +3326,7 @@ begin
     stream := f_library.open_live_file(normalized_path);
     try
         size := stream.Size;
-        content_hash := nc_sha256_stream(stream);
+        content_hash := f_library.stream_hash(normalized_path, stream);
     finally
         stream.Free;
     end;
@@ -2409,7 +3486,7 @@ begin
     password := request.ContentFields.Values['password'];
     try
         login_status := f_auth.login(username, password,
-            request.RemoteAddress, session_token, context);
+            client_address(request), session_token, context);
     finally
         password := '';
     end;
@@ -2937,6 +4014,11 @@ begin
     path := request_path(request.Url);
 
     try
+        if Assigned(f_ready_notifier) and (not f_ready_notifier()) then
+        begin
+            raise Exception.Create('Server readiness publication failed.');
+        end;
+
         f_logger.info(request_id + ' ' + request.Method + ' ' + path);
 
         if (Trim(request.GetFieldByName('Transfer-Encoding')) <> '') then
@@ -3209,6 +4291,10 @@ begin
     f_logger := nil;
     f_server := nil;
     f_instance_id := '';
+    f_listener_error := '';
+    f_ready_file := '';
+    f_ready_lock := TCriticalSection.Create;
+    f_stop_query := nil;
     f_upload_manager := nil;
 end;
 
@@ -3227,20 +4313,105 @@ begin
     FreeAndNil(f_logger);
     FreeAndNil(f_library);
     FreeAndNil(f_config);
+    f_ready_lock.Free;
     inherited Destroy;
 end;
 
-procedure Tnc_server_app.start(config_path : string);
+function Tnc_server_app.publish_readiness : Boolean;
 var
+    ready_file : string;
+    ready_parent : string;
+begin
+    result := true;
+    f_ready_lock.Acquire;
+    try
+        if f_listener_error <> '' then
+        begin
+            result := false;
+            exit;
+        end;
+
+        if f_ready_file = '' then
+        begin
+            exit;
+        end;
+
+        ready_file := f_ready_file;
+        ready_parent := ExtractFileDir(ready_file);
+
+        try
+            if ready_parent <> '' then
+            begin
+                nc_ensure_directory(ready_parent);
+            end;
+
+            nc_write_string_file_atomic(ready_file, ready_parent,
+                RawByteString('ready' + LineEnding));
+            f_ready_file := '';
+        except
+            on err : Exception do
+            begin
+                f_listener_error :=
+                    'Could not publish server readiness: ' + err.Message;
+                f_logger.error(f_listener_error);
+                result := false;
+            end;
+        end;
+    finally
+        f_ready_lock.Release;
+    end;
+end;
+
+procedure Tnc_server_app.server_accept_idle(sender : TObject);
+begin
+    if not publish_readiness then
+    begin
+        f_server.Active := false;
+        exit;
+    end;
+
+    if Assigned(f_stop_query) and f_stop_query() and
+        Assigned(f_server) and f_server.Active then
+    begin
+        f_logger.info('Shutdown requested; stopping the HTTP listener.');
+        f_server.Active := false;
+    end;
+
+    try
+        f_library.flush_hash_index(true);
+    except
+        on err : Exception do
+        begin
+            f_logger.warn('Unable to save the file hash index: ' + err.Message);
+        end;
+    end;
+end;
+
+procedure Tnc_server_app.start(config_path : string;
+    stop_query : Tnc_stop_query; ready_file : string);
+var
+    listener_error : string;
     users_file_existed : Boolean;
     users_path : string;
 begin
+    f_stop_query := stop_query;
+    f_ready_file := Trim(ready_file);
+
+    if f_ready_file <> '' then
+    begin
+        f_ready_file := ExpandFileName(f_ready_file);
+    end;
+
     f_config := Tnc_server_config.create;
     f_config.load_from_file(config_path);
     f_logger := Tnc_logger.create(f_config.log_file);
     f_library := Tnc_file_library.create(f_config.library_path);
     f_library.default_version_count := f_config.default_version_count;
     f_library.initialize;
+    { Keep Web multipart temporary files private to the library and on the
+      same volume; each request deletes its own files. }
+    TRequest.DefaultRequestUploadDir := IncludeTrailingPathDelimiter(
+        f_library.tmp_path);
     f_change_journal := Tnc_change_journal.create(f_library.meta_path,
         f_library.tmp_path);
     f_change_journal.initialize;
@@ -3273,10 +4444,12 @@ begin
     f_config.admin_password := '';
     f_server := Tnc_http_server.create(f_config, f_library, f_auth, f_logger,
         f_instance_id, f_change_journal, f_upload_manager);
+    f_server.ready_notifier := @publish_readiness;
     f_server.Address := f_config.address;
     f_server.Port := f_config.port;
     f_server.Threaded := true;
     f_server.AcceptIdleTimeout := 1000;
+    f_server.OnAcceptIdle := @server_accept_idle;
     f_server.UseSSL := f_config.use_https;
 
     if f_config.use_https then
@@ -3293,14 +4466,47 @@ begin
     f_logger.info(Format('Starting Lazync server on %s:%d.',
         [f_config.address, f_config.port]));
     f_server.Active := true;
+
+    f_ready_lock.Acquire;
+    try
+        listener_error := f_listener_error;
+    finally
+        f_ready_lock.Release;
+    end;
+
+    if listener_error <> '' then
+    begin
+        raise Exception.Create(listener_error);
+    end;
+
+    f_logger.info('The Lazync HTTP listener has stopped.');
 end;
 
-procedure Tnc_server_app.write_example_config(config_path : string);
+procedure Tnc_server_app.write_example_config(config_path : string;
+    library_path : string; log_file : string; reverse_proxy : Boolean);
 var
     config : Tnc_server_config;
 begin
     config := Tnc_server_config.create;
     try
+        if Trim(library_path) <> '' then
+        begin
+            config.library_path := ExpandFileName(library_path);
+        end;
+
+        if Trim(log_file) <> '' then
+        begin
+            config.log_file := ExpandFileName(log_file);
+        end;
+
+        if reverse_proxy then
+        begin
+            config.address := '127.0.0.1';
+            config.use_https := false;
+            config.web_secure_cookie := true;
+            config.trusted_proxies := '127.0.0.1';
+        end;
+
         config.write_example(config_path);
     finally
         config.Free;

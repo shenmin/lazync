@@ -7,11 +7,42 @@ unit nc_hash;
 interface
 
 uses
-    Classes;
+    Classes,
+    SysUtils;
+
+type
+    { Incremental SHA-256 state. It can be serialized so a resumable upload can
+      continue hashing after a server restart without rereading its data. }
+    Tnc_sha256_context = record
+        state : array[0..7] of LongWord;
+        buffer : array[0..63] of Byte;
+        buffer_len : Integer;
+        total_len : QWord;
+    end;
+
+    { Returns true when a long hash should stop; the hash then raises EAbort. }
+    Tnc_hash_cancel_query = function : Boolean of object;
+
+procedure nc_sha256_init(out context : Tnc_sha256_context);
+procedure nc_sha256_update(var context : Tnc_sha256_context; data : PByte;
+    data_len : PtrUInt);
+{ Returns the digest of everything added so far without changing context. }
+function nc_sha256_final_hex(const context : Tnc_sha256_context) : string;
+function nc_sha256_context_to_text(const context : Tnc_sha256_context) : string;
+function nc_sha256_context_from_text(text : string;
+    out context : Tnc_sha256_context) : Boolean;
 
 function nc_sha256_string(value : string) : string;
-function nc_sha256_file(file_path : string) : string;
-function nc_sha256_stream(stream : TStream) : string;
+function nc_sha256_file(file_path : string;
+    cancel_query : Tnc_hash_cancel_query = nil) : string;
+{ Hashes the whole stream from position 0 and leaves it at position 0. }
+function nc_sha256_stream(stream : TStream;
+    cancel_query : Tnc_hash_cancel_query = nil) : string;
+{ Adds up to count bytes read from the stream's current position and returns
+  how many were added. }
+function nc_sha256_update_stream(var context : Tnc_sha256_context;
+    stream : TStream; count : Int64;
+    cancel_query : Tnc_hash_cancel_query = nil) : Int64;
 function nc_is_sha256_hex(value : string) : Boolean;
 function nc_hmac_sha256_string(key : string; value : string) : string;
 function nc_pbkdf2_sha256(password : string; salt : string;
@@ -19,19 +50,13 @@ function nc_pbkdf2_sha256(password : string; salt : string;
 
 implementation
 
-uses
-    SysUtils;
+const
+    nc_hash_read_buffer_bytes = 1048576;
+    nc_sha256_context_format = 'sha256v1';
 
 type
     Tnc_sha256_digest = array[0..31] of Byte;
     Tnc_sha256_block = array[0..63] of Byte;
-
-    Tnc_sha256_context = record
-        state : array[0..7] of LongWord;
-        buffer : Tnc_sha256_block;
-        buffer_len : Integer;
-        total_len : QWord;
-    end;
 
     Tnc_hmac_sha256_context = record
         inner_seed : Tnc_sha256_context;
@@ -58,42 +83,11 @@ const
         $90befffa, $a4506ceb, $bef9a3f7, $c67178f2
     );
 
-function nc_rotr32(value : LongWord; bits : Byte) : LongWord;
-begin
-    result := (value shr bits) or (value shl (32 - bits));
-end;
-
-function nc_ch(x_value : LongWord; y_value : LongWord; z_value : LongWord) : LongWord;
-begin
-    result := (x_value and y_value) xor ((not x_value) and z_value);
-end;
-
-function nc_maj(x_value : LongWord; y_value : LongWord; z_value : LongWord) : LongWord;
-begin
-    result := (x_value and y_value) xor (x_value and z_value) xor (y_value and z_value);
-end;
-
-function nc_big_sigma0(value : LongWord) : LongWord;
-begin
-    result := nc_rotr32(value, 2) xor nc_rotr32(value, 13) xor nc_rotr32(value, 22);
-end;
-
-function nc_big_sigma1(value : LongWord) : LongWord;
-begin
-    result := nc_rotr32(value, 6) xor nc_rotr32(value, 11) xor nc_rotr32(value, 25);
-end;
-
-function nc_small_sigma0(value : LongWord) : LongWord;
-begin
-    result := nc_rotr32(value, 7) xor nc_rotr32(value, 18) xor (value shr 3);
-end;
-
-function nc_small_sigma1(value : LongWord) : LongWord;
-begin
-    result := nc_rotr32(value, 17) xor nc_rotr32(value, 19) xor (value shr 10);
-end;
-
-procedure nc_sha256_transform(var context : Tnc_sha256_context; const block : Tnc_sha256_block);
+{ Processes whole 64-byte blocks directly from the caller's memory. RorDWord and
+  BEtoN compile to single instructions, which makes this several times faster
+  than calling a helper per operation. }
+procedure nc_sha256_compress(var context : Tnc_sha256_context; data : PByte;
+    block_count : PtrUInt);
 var
     a_value : LongWord;
     b_value : LongWord;
@@ -103,61 +97,70 @@ var
     f_value : LongWord;
     g_value : LongWord;
     h_value : LongWord;
+    index : Integer;
     temp1 : LongWord;
     temp2 : LongWord;
-    index : Integer;
     words : array[0..63] of LongWord;
 begin
-    for index := 0 to 15 do
+    while block_count > 0 do
     begin
-        words[index] :=
-            (LongWord(block[index * 4]) shl 24) or
-            (LongWord(block[index * 4 + 1]) shl 16) or
-            (LongWord(block[index * 4 + 2]) shl 8) or
-            LongWord(block[index * 4 + 3]);
+        for index := 0 to 15 do
+        begin
+            words[index] := BEtoN(PLongWord(data + index * 4)^);
+        end;
+
+        for index := 16 to 63 do
+        begin
+            words[index] := (RorDWord(words[index - 2], 17) xor
+                RorDWord(words[index - 2], 19) xor (words[index - 2] shr 10)) +
+                words[index - 7] +
+                (RorDWord(words[index - 15], 7) xor
+                RorDWord(words[index - 15], 18) xor (words[index - 15] shr 3)) +
+                words[index - 16];
+        end;
+
+        a_value := context.state[0];
+        b_value := context.state[1];
+        c_value := context.state[2];
+        d_value := context.state[3];
+        e_value := context.state[4];
+        f_value := context.state[5];
+        g_value := context.state[6];
+        h_value := context.state[7];
+
+        for index := 0 to 63 do
+        begin
+            temp1 := h_value + (RorDWord(e_value, 6) xor RorDWord(e_value, 11) xor
+                RorDWord(e_value, 25)) +
+                (g_value xor (e_value and (f_value xor g_value))) +
+                nc_sha256_k[index] + words[index];
+            temp2 := (RorDWord(a_value, 2) xor RorDWord(a_value, 13) xor
+                RorDWord(a_value, 22)) +
+                ((a_value and b_value) or (c_value and (a_value or b_value)));
+            h_value := g_value;
+            g_value := f_value;
+            f_value := e_value;
+            e_value := d_value + temp1;
+            d_value := c_value;
+            c_value := b_value;
+            b_value := a_value;
+            a_value := temp1 + temp2;
+        end;
+
+        Inc(context.state[0], a_value);
+        Inc(context.state[1], b_value);
+        Inc(context.state[2], c_value);
+        Inc(context.state[3], d_value);
+        Inc(context.state[4], e_value);
+        Inc(context.state[5], f_value);
+        Inc(context.state[6], g_value);
+        Inc(context.state[7], h_value);
+        Inc(data, 64);
+        Dec(block_count);
     end;
-
-    for index := 16 to 63 do
-    begin
-        words[index] := nc_small_sigma1(words[index - 2]) + words[index - 7] +
-            nc_small_sigma0(words[index - 15]) + words[index - 16];
-    end;
-
-    a_value := context.state[0];
-    b_value := context.state[1];
-    c_value := context.state[2];
-    d_value := context.state[3];
-    e_value := context.state[4];
-    f_value := context.state[5];
-    g_value := context.state[6];
-    h_value := context.state[7];
-
-    for index := 0 to 63 do
-    begin
-        temp1 := h_value + nc_big_sigma1(e_value) + nc_ch(e_value, f_value, g_value) +
-            nc_sha256_k[index] + words[index];
-        temp2 := nc_big_sigma0(a_value) + nc_maj(a_value, b_value, c_value);
-        h_value := g_value;
-        g_value := f_value;
-        f_value := e_value;
-        e_value := d_value + temp1;
-        d_value := c_value;
-        c_value := b_value;
-        b_value := a_value;
-        a_value := temp1 + temp2;
-    end;
-
-    context.state[0] := context.state[0] + a_value;
-    context.state[1] := context.state[1] + b_value;
-    context.state[2] := context.state[2] + c_value;
-    context.state[3] := context.state[3] + d_value;
-    context.state[4] := context.state[4] + e_value;
-    context.state[5] := context.state[5] + f_value;
-    context.state[6] := context.state[6] + g_value;
-    context.state[7] := context.state[7] + h_value;
 end;
 
-procedure nc_sha256_init(var context : Tnc_sha256_context);
+procedure nc_sha256_init(out context : Tnc_sha256_context);
 begin
     context.state[0] := $6a09e667;
     context.state[1] := $bb67ae85;
@@ -172,17 +175,24 @@ begin
     FillChar(context.buffer, SizeOf(context.buffer), 0);
 end;
 
-procedure nc_sha256_update(var context : Tnc_sha256_context; data : PByte; data_len : PtrUInt);
+procedure nc_sha256_update(var context : Tnc_sha256_context; data : PByte;
+    data_len : PtrUInt);
 var
-    copy_len : Integer;
+    block_count : PtrUInt;
+    copy_len : PtrUInt;
 begin
+    if data_len = 0 then
+    begin
+        exit;
+    end;
+
     context.total_len := context.total_len + data_len;
 
-    while (data_len > 0) do
+    if context.buffer_len > 0 then
     begin
-        copy_len := 64 - context.buffer_len;
+        copy_len := 64 - PtrUInt(context.buffer_len);
 
-        if (copy_len > data_len) then
+        if copy_len > data_len then
         begin
             copy_len := data_len;
         end;
@@ -192,15 +202,33 @@ begin
         Inc(data, copy_len);
         Dec(data_len, copy_len);
 
-        if (context.buffer_len = 64) then
+        if context.buffer_len < 64 then
         begin
-            nc_sha256_transform(context, context.buffer);
-            context.buffer_len := 0;
+            exit;
         end;
+
+        nc_sha256_compress(context, @context.buffer[0], 1);
+        context.buffer_len := 0;
+    end;
+
+    block_count := data_len div 64;
+
+    if block_count > 0 then
+    begin
+        nc_sha256_compress(context, data, block_count);
+        Inc(data, block_count * 64);
+        Dec(data_len, block_count * 64);
+    end;
+
+    if data_len > 0 then
+    begin
+        Move(data^, context.buffer[0], data_len);
+        context.buffer_len := data_len;
     end;
 end;
 
-procedure nc_sha256_final(var context : Tnc_sha256_context; out digest : Tnc_sha256_digest);
+procedure nc_sha256_final(var context : Tnc_sha256_context;
+    out digest : Tnc_sha256_digest);
 var
     bit_len : QWord;
     index : Integer;
@@ -252,6 +280,106 @@ begin
     begin
         result[index * 2 + 1] := hex_chars[(digest[index] shr 4) + 1];
         result[index * 2 + 2] := hex_chars[(digest[index] and $0f) + 1];
+    end;
+end;
+
+function nc_sha256_final_hex(const context : Tnc_sha256_context) : string;
+var
+    digest : Tnc_sha256_digest;
+    working : Tnc_sha256_context;
+begin
+    working := context;
+    nc_sha256_final(working, digest);
+    result := nc_digest_to_hex(digest);
+end;
+
+function nc_sha256_context_to_text(const context : Tnc_sha256_context) : string;
+var
+    index : Integer;
+begin
+    result := nc_sha256_context_format + ':';
+
+    for index := 0 to 7 do
+    begin
+        result := result + LowerCase(IntToHex(context.state[index], 8));
+    end;
+
+    result := result + ':' + IntToStr(context.total_len) + ':';
+
+    for index := 0 to context.buffer_len - 1 do
+    begin
+        result := result + LowerCase(IntToHex(context.buffer[index], 2));
+    end;
+end;
+
+function nc_sha256_context_from_text(text : string;
+    out context : Tnc_sha256_context) : Boolean;
+var
+    buffer_text : string;
+    index : Integer;
+    parts : TStringList;
+    state_text : string;
+    total_len : QWord;
+    value : LongInt;
+begin
+    result := false;
+    nc_sha256_init(context);
+    parts := TStringList.Create;
+    try
+        parts.StrictDelimiter := true;
+        parts.Delimiter := ':';
+        parts.QuoteChar := #0;
+        parts.DelimitedText := text;
+
+        if (parts.Count <> 4) or (parts[0] <> nc_sha256_context_format) then
+        begin
+            exit;
+        end;
+
+        state_text := parts[1];
+        buffer_text := parts[3];
+
+        if (Length(state_text) <> 64) or
+            (not TryStrToQWord(parts[2], total_len)) or
+            (Length(buffer_text) <> Integer(total_len mod 64) * 2) then
+        begin
+            exit;
+        end;
+
+        for index := 1 to Length(state_text) do
+        begin
+            if not (state_text[index] in ['0'..'9', 'a'..'f']) then
+            begin
+                exit;
+            end;
+        end;
+
+        for index := 1 to Length(buffer_text) do
+        begin
+            if not (buffer_text[index] in ['0'..'9', 'a'..'f']) then
+            begin
+                exit;
+            end;
+        end;
+
+        for index := 0 to 7 do
+        begin
+            context.state[index] := LongWord(StrToQWord('$' +
+                Copy(state_text, index * 8 + 1, 8)));
+        end;
+
+        context.total_len := total_len;
+        context.buffer_len := Length(buffer_text) div 2;
+
+        for index := 0 to context.buffer_len - 1 do
+        begin
+            value := StrToInt('$' + Copy(buffer_text, index * 2 + 1, 2));
+            context.buffer[index] := Byte(value);
+        end;
+
+        result := true;
+    finally
+        parts.Free;
     end;
 end;
 
@@ -410,7 +538,6 @@ end;
 function nc_sha256_string(value : string) : string;
 var
     context : Tnc_sha256_context;
-    digest : Tnc_sha256_digest;
 begin
     nc_sha256_init(context);
 
@@ -419,43 +546,71 @@ begin
         nc_sha256_update(context, PByte(Pointer(value)), Length(value));
     end;
 
-    nc_sha256_final(context, digest);
-    result := nc_digest_to_hex(digest);
+    result := nc_sha256_final_hex(context);
 end;
 
-function nc_sha256_file(file_path : string) : string;
+function nc_sha256_file(file_path : string;
+    cancel_query : Tnc_hash_cancel_query) : string;
 var
     file_stream : TFileStream;
 begin
     file_stream := TFileStream.Create(file_path, fmOpenRead or fmShareDenyWrite);
     try
-        result := nc_sha256_stream(file_stream);
+        result := nc_sha256_stream(file_stream, cancel_query);
     finally
         file_stream.Free;
     end;
 end;
 
-function nc_sha256_stream(stream : TStream) : string;
+function nc_sha256_update_stream(var context : Tnc_sha256_context;
+    stream : TStream; count : Int64;
+    cancel_query : Tnc_hash_cancel_query) : Int64;
+var
+    buffer : PByte;
+    read_count : LongInt;
+    request_count : LongInt;
+begin
+    result := 0;
+    GetMem(buffer, nc_hash_read_buffer_bytes);
+    try
+        while result < count do
+        begin
+            if Assigned(cancel_query) and cancel_query() then
+            begin
+                raise EAbort.Create('Hashing was cancelled.');
+            end;
+
+            request_count := nc_hash_read_buffer_bytes;
+
+            if count - result < request_count then
+            begin
+                request_count := LongInt(count - result);
+            end;
+
+            read_count := stream.Read(buffer^, request_count);
+
+            if read_count <= 0 then
+            begin
+                break;
+            end;
+
+            nc_sha256_update(context, buffer, read_count);
+            Inc(result, read_count);
+        end;
+    finally
+        FreeMem(buffer);
+    end;
+end;
+
+function nc_sha256_stream(stream : TStream;
+    cancel_query : Tnc_hash_cancel_query) : string;
 var
     context : Tnc_sha256_context;
-    digest : Tnc_sha256_digest;
-    read_count : LongInt;
-    buffer : array[0..8191] of Byte;
 begin
     nc_sha256_init(context);
     stream.Position := 0;
-
-    repeat
-        read_count := stream.Read(buffer, SizeOf(buffer));
-
-        if (read_count > 0) then
-        begin
-            nc_sha256_update(context, @buffer[0], read_count);
-        end;
-    until (read_count = 0);
-
-    nc_sha256_final(context, digest);
-    result := nc_digest_to_hex(digest);
+    nc_sha256_update_stream(context, stream, High(Int64), cancel_query);
+    result := nc_sha256_final_hex(context);
     stream.Position := 0;
 end;
 

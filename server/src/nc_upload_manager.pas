@@ -8,7 +8,8 @@ interface
 uses
     Classes,
     SyncObjs,
-    nc_file_library;
+    nc_file_library,
+    nc_hash;
 
 type
     Tnc_upload_status = record
@@ -76,11 +77,12 @@ uses
     SysUtils,
     nc_error_codes,
     nc_errors,
-    nc_file_ops,
-    nc_hash;
+    nc_file_ops;
 
 const
-    nc_upload_manifest_format = 1;
+    { Format 2 adds the running SHA-256 state of the received prefix, so a
+      commit only checks the digest and renames the part file. }
+    nc_upload_manifest_format = 2;
     nc_max_active_uploads = 1024;
     nc_max_upload_manifest_bytes = 65536;
     nc_upload_stale_seconds = Int64(7) * 24 * 60 * 60;
@@ -89,6 +91,7 @@ type
     Tnc_upload_session = class
     public
         value : Tnc_upload_status;
+        context : Tnc_sha256_context;
     end;
 
 function nc_upload_now_unix : Int64;
@@ -228,6 +231,7 @@ begin
             session.value.expected_current_hash);
         json.Add('chunk_size', session.value.chunk_size);
         json.Add('received_bytes', session.value.received_bytes);
+        json.Add('hash_state', nc_sha256_context_to_text(session.context));
         json.Add('created_unix', session.value.created_unix);
         json.Add('updated_unix', session.value.updated_unix);
         nc_write_string_file_atomic(manifest_path_unlocked(
@@ -313,6 +317,13 @@ begin
             session.value.updated_unix := TJSONObject(data).Get(
                 'updated_unix', Int64(0));
 
+            { Older manifests carry no hash state; those uploads restart. }
+            if not nc_sha256_context_from_text(TJSONObject(data).Get(
+                'hash_state', ''), session.context) then
+            begin
+                exit;
+            end;
+
             if (TJSONObject(data).Get('format', 0) <>
                 nc_upload_manifest_format) or
                 (session.value.upload_id <> upload_id) or
@@ -328,6 +339,8 @@ begin
                 (session.value.chunk_size <> f_max_chunk_bytes) or
                 (session.value.received_bytes < 0) or
                 (session.value.received_bytes > session.value.size) or
+                (Int64(session.context.total_len) <>
+                session.value.received_bytes) or
                 (session.value.updated_unix <= 0) or
                 (now_unix - session.value.updated_unix >
                 nc_upload_stale_seconds) then
@@ -556,9 +569,15 @@ begin
             session.value.content_hash := content_hash;
             session.value.expected_current_hash := expected_current_hash;
             session.value.chunk_size := f_max_chunk_bytes;
+            nc_sha256_init(session.context);
+
             if already_committed then
             begin
+                { Nothing will be received; record the final length so the
+                  manifest stays consistent. }
                 session.value.received_bytes := size;
+                session.context.total_len := QWord(size);
+                session.context.buffer_len := Integer(size mod 64);
             end
             else
             begin
@@ -626,8 +645,8 @@ procedure Tnc_upload_manager.write_chunk(account_id : string;
     content_hash : string; out status : Tnc_upload_status);
 var
     actual_hash : string;
-    content_stream : TMemoryStream;
     file_stream : TFileStream;
+    old_context : Tnc_sha256_context;
     old_received : Int64;
     session : Tnc_upload_session;
     session_object : TObject;
@@ -646,14 +665,7 @@ begin
             'Chunk size exceeds the configured limit.', 413);
     end;
 
-    content_stream := TMemoryStream.Create;
-    try
-        content_stream.WriteBuffer(Pointer(content)^, Length(content));
-        content_stream.Position := 0;
-        actual_hash := nc_sha256_stream(content_stream);
-    finally
-        content_stream.Free;
-    end;
+    actual_hash := nc_sha256_string(content);
 
     if actual_hash <> content_hash then
     begin
@@ -701,6 +713,9 @@ begin
             end;
 
             old_received := session.value.received_bytes;
+            old_context := session.context;
+            nc_sha256_update(session.context, PByte(Pointer(content)),
+                Length(content));
             session.value.received_bytes := file_stream.Size;
             session.value.updated_unix := nc_upload_now_unix;
 
@@ -709,6 +724,7 @@ begin
             except
                 file_stream.Size := old_received;
                 session.value.received_bytes := old_received;
+                session.context := old_context;
                 raise;
             end;
         finally
@@ -775,13 +791,23 @@ begin
                 nc_raise_error(nc_error_storage_failure,
                     'Upload storage size is inconsistent.');
             end;
-
-            result := f_library.write_live_stream(session.value.relative_path,
-                file_stream, session.value.content_hash,
-                session.value.expected_current_hash);
         finally
             file_stream.Free;
         end;
+
+        { Every chunk was verified and folded into the running hash, so the
+          part file is committed by renaming it instead of copying it. }
+        if nc_sha256_final_hex(session.context) <> session.value.content_hash then
+        begin
+            index := f_sessions.IndexOf(upload_id);
+            remove_session_unlocked(index);
+            nc_raise_error(nc_error_hash_mismatch,
+                'Uploaded content hash does not match.', 422);
+        end;
+
+        result := f_library.commit_prepared_file(session.value.relative_path,
+            part_path_unlocked(upload_id), session.value.content_hash,
+            session.value.expected_current_hash);
 
         index := f_sessions.IndexOf(upload_id);
         remove_session_unlocked(index);

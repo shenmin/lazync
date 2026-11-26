@@ -37,10 +37,22 @@ type
         f_endpoint_update_pending : Boolean;
         f_endpoint_reauth_after_health : Boolean;
         f_exit_requested : Boolean;
+        { Number of dialogs currently running their own message loop. The
+          sync timer does no work while one is open, so its handlers cannot
+          re-enter the code that opened the dialog. }
+        f_modal_depth : Integer;
+        { A shutdown request that arrived while a dialog was open; it is
+          carried out once the dialog has returned. }
+        f_shutdown_pending : Boolean;
         f_last_notification_at : QWord;
         f_last_notification_key : string;
         f_session_token : string;
         f_sync_engine : Tnc_sync_engine;
+        { Stopped engines that are still finishing a transfer or hash. They
+          are freed from the timer once their thread has exited, so the UI
+          never waits for network or disk work. }
+        f_retiring_engines : TList;
+        f_sync_start_pending : Boolean;
         f_sync_paused : Boolean;
         f_sync_refresh_pending : Boolean;
         f_sync_status_code : Integer;
@@ -174,6 +186,7 @@ type
         procedure start_certificate_probe(retry_kind : Tnc_http_task_kind;
             verification_error : string);
         procedure stop_sync;
+        procedure reap_retired_engines(wait : Boolean);
         procedure show_main_window;
         procedure show_tray_notification(notification_key : string;
             title : string; message : string; flags : TBalloonFlags);
@@ -194,6 +207,11 @@ type
         procedure on_language_change(sender : TObject);
         procedure on_login_click(sender : TObject);
         procedure on_query_end_session(var cancel : Boolean);
+        procedure on_end_session(sender : TObject);
+        procedure show_error_dialog(message_text : string);
+        function show_confirm_dialog(message_text : string) : Boolean;
+        procedure cancel_modal_forms;
+        function confirm_certificate(task : Tnc_http_task) : Boolean;
         procedure on_refresh_click(sender : TObject);
         procedure on_remove_filter_click(sender : TObject);
         procedure on_save_settings_click(sender : TObject);
@@ -285,10 +303,14 @@ begin
     f_endpoint_update_pending := false;
     f_endpoint_reauth_after_health := false;
     f_exit_requested := false;
+    f_modal_depth := 0;
+    f_shutdown_pending := false;
     f_last_notification_at := 0;
     f_last_notification_key := '';
     f_session_token := '';
     f_sync_engine := nil;
+    f_retiring_engines := TList.Create;
+    f_sync_start_pending := false;
     f_sync_paused := false;
     f_sync_refresh_pending := false;
     f_sync_status_code := nc_sync_ui_inactive;
@@ -322,6 +344,7 @@ begin
         f_page_control.ActivePage := f_files_tab;
     end;
     Application.OnQueryEndSession := @on_query_end_session;
+    Application.OnEndSession := @on_end_session;
     f_sync_timer.Enabled := true;
 end;
 
@@ -332,6 +355,7 @@ var
 begin
     f_closing := true;
     Application.OnQueryEndSession := nil;
+    Application.OnEndSession := nil;
 
     if Assigned(f_tray_icon) then
     begin
@@ -359,6 +383,12 @@ begin
     begin
         f_sync_engine.Terminate;
         FreeAndNil(f_sync_engine);
+    end;
+
+    if Assigned(f_retiring_engines) then
+    begin
+        reap_retired_engines(true);
+        FreeAndNil(f_retiring_engines);
     end;
 
     if Assigned(f_tasks) then
@@ -1625,6 +1655,11 @@ var
     server_url : string;
     username : string;
 begin
+    { An engine may have been started while the revocation was pending, and
+      a stopped engine may still be writing its state into the folder. }
+    stop_sync;
+    reap_retired_engines(true);
+
     if not f_config.has_binding then
     begin
         f_pending_device_id := '';
@@ -1763,6 +1798,7 @@ begin
         f_auto_login_retry_at := 0;
         f_password_edit.Text := '';
         f_folder_edit.Text := f_config.sync_folder;
+        f_sync_paused := false;
         set_authenticated(false);
         update_binding_ui;
         f_page_control.ActivePage := f_login_tab;
@@ -1838,6 +1874,19 @@ begin
                 append_activity(ui_text('Folder created locally: ',
                     '本地已创建文件夹：') + sync_event.relative_path);
                 f_sync_refresh_pending := true;
+            end;
+
+            nc_sync_skipped:
+            begin
+                append_activity(ui_text('Not synchronized: ',
+                    '未同步：') + sync_event.relative_path + '  ' +
+                    sync_event.message);
+                show_tray_notification('sync-skipped',
+                    ui_text('Some items are not synchronized',
+                        '部分项目未同步'),
+                    ui_text('A file or folder name is not supported: ',
+                        '文件或文件夹名称不受支持：') +
+                    sync_event.relative_path, bfWarning);
             end;
 
             nc_sync_conflict:
@@ -1955,8 +2004,9 @@ begin
 
     if not value then
     begin
+        { A pause chosen by the user survives session renewal and
+          reconnects; it is cleared only when the folder is unlinked. }
         f_session_token := '';
-        f_sync_paused := false;
         f_sync_refresh_pending := false;
         stop_sync;
         f_files_directory := '';
@@ -2182,7 +2232,10 @@ procedure Tnc_main_form.start_sync;
 begin
     stop_sync;
 
-    if (not f_authenticated) or f_closing or
+    { An unlink in progress or a pending exit must not be overtaken by an
+      engine started from the tray or the settings. }
+    if (not f_authenticated) or f_closing or f_unbind_pending or
+        f_exit_requested or f_shutdown_pending or
         (not f_config.has_binding) then
     begin
         exit;
@@ -2191,6 +2244,15 @@ begin
     if f_sync_paused then
     begin
         set_sync_status(nc_sync_ui_paused);
+        exit;
+    end;
+
+    { The previous engine still holds the folder lock; the timer starts the
+      new one as soon as it has exited. }
+    if f_retiring_engines.Count > 0 then
+    begin
+        f_sync_start_pending := true;
+        set_sync_status(nc_sync_ui_starting);
         exit;
     end;
 
@@ -2224,13 +2286,34 @@ end;
 
 procedure Tnc_main_form.stop_sync;
 begin
+    f_sync_start_pending := false;
+
     if Assigned(f_sync_engine) then
     begin
         f_sync_engine.Terminate;
-        FreeAndNil(f_sync_engine);
+        f_retiring_engines.Add(f_sync_engine);
+        f_sync_engine := nil;
+        reap_retired_engines(false);
     end;
 
     set_sync_status(nc_sync_ui_inactive);
+end;
+
+procedure Tnc_main_form.reap_retired_engines(wait : Boolean);
+var
+    engine : Tnc_sync_engine;
+    index : Integer;
+begin
+    for index := f_retiring_engines.Count - 1 downto 0 do
+    begin
+        engine := Tnc_sync_engine(f_retiring_engines[index]);
+
+        if wait or engine.Finished then
+        begin
+            f_retiring_engines.Delete(index);
+            engine.Free;
+        end;
+    end;
 end;
 
 procedure Tnc_main_form.start_request(kind : Tnc_http_task_kind; url : string;
@@ -2632,6 +2715,19 @@ begin
                             schedule_auto_login_retry;
                             set_sync_status(nc_sync_ui_reconnecting);
                         end
+                        else if (response.status_code = 429) or
+                            (response.status_code = 502) or
+                            (response.status_code = 503) or
+                            (response.status_code = 504) then
+                        begin
+                            { The server is throttling, restarting, or behind
+                              an unavailable proxy; the credential is intact. }
+                            f_login_status_label.Caption := ui_text(
+                                'The server is temporarily unavailable. Lazync will reconnect automatically.',
+                                '服务器暂时不可用，Lazync 将自动重新连接。');
+                            schedule_auto_login_retry;
+                            set_sync_status(nc_sync_ui_reconnecting);
+                        end
                         else
                         begin
                             f_login_status_label.Caption := ui_text(
@@ -2788,14 +2884,12 @@ begin
                             set_authenticated(false);
                         end;
                     end
-                    else if nc_confirm_server_certificate(self,
-                        server_base_url,
-                        current_certificate_pin_sha256,
-                        response.certificate_sha256,
-                        response.certificate_subject,
-                        response.certificate_issuer,
-                        response.certificate_info,
-                        f_certificate_verification_error, is_cn) then
+                    else if f_shutdown_pending or f_exit_requested then
+                    begin
+                        { Closing: the certificate was neither accepted nor
+                          rejected, so nothing is recorded. }
+                    end
+                    else if confirm_certificate(task) then
                     begin
                         f_pending_certificate_pin_sha256 :=
                             response.certificate_sha256;
@@ -2842,7 +2936,7 @@ begin
                     begin
                         data := GetJSON(UTF8String(response.body));
                         try
-                            if data.JSONType <> jtObject then
+                            if (not Assigned(data)) or (data.JSONType <> jtObject) then
                             begin
                                 raise Exception.Create(
                                     'Health response is not a JSON object.');
@@ -3467,6 +3561,7 @@ end;
 procedure Tnc_main_form.browse_folder(sender : TObject);
 var
     dialog : TSelectDirectoryDialog;
+    dialog_accepted : Boolean;
     selected_folder : string;
 begin
     if f_config.has_binding then
@@ -3474,8 +3569,8 @@ begin
         if (not DirectoryExists(f_config.active_binding.local_root)) or
             (not OpenDocument(f_config.active_binding.local_root)) then
         begin
-            MessageDlg(ui_text('Unable to open the managed folder.',
-                '无法打开托管目录。'), mtError, [mbOK], 0);
+            show_error_dialog(ui_text('Unable to open the managed folder.',
+                '无法打开托管目录。'));
         end;
 
         exit;
@@ -3488,7 +3583,14 @@ begin
             '选择或创建要绑定到此账号的本地目录');
         dialog.FileName := Trim(f_folder_edit.Text);
 
-        if dialog.Execute then
+        Inc(f_modal_depth);
+        try
+            dialog_accepted := dialog.Execute;
+        finally
+            Dec(f_modal_depth);
+        end;
+
+        if dialog_accepted then
         begin
             selected_folder := ExpandFileName(dialog.FileName);
             f_folder_edit.Text := selected_folder;
@@ -3825,10 +3927,9 @@ begin
         update_binding_ui;
     end;
 
-    if MessageDlg(ui_text(
+    if not show_confirm_dialog(ui_text(
         'Sign out and unlink this folder? Local files will not be deleted.',
-        '确定退出登录并解绑此目录吗？本地文件不会被删除。'),
-        mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+        '确定退出登录并解绑此目录吗？本地文件不会被删除。')) then
     begin
         exit;
     end;
@@ -3979,14 +4080,14 @@ begin
         PWideChar(website_url), nil, nil, SW_SHOWNORMAL));
     if shell_result <= 32 then
     begin
-        MessageDlg(ui_text('Unable to open the project website.',
-            '无法打开项目官网。'), mtError, [mbOK], 0);
+        show_error_dialog(ui_text('Unable to open the project website.',
+            '无法打开项目官网。'));
     end;
     {$ELSE}
     if not OpenURL(nc_project_website) then
     begin
-        MessageDlg(ui_text('Unable to open the project website.',
-            '无法打开项目官网。'), mtError, [mbOK], 0);
+        show_error_dialog(ui_text('Unable to open the project website.',
+            '无法打开项目官网。'));
     end;
     {$ENDIF}
 end;
@@ -4041,6 +4142,29 @@ begin
         exit;
     end;
 
+    { The shutdown event resets when read, so a request is remembered. }
+    if nc_client_shutdown_requested then
+    begin
+        f_shutdown_pending := true;
+    end;
+
+    if f_modal_depth > 0 then
+    begin
+        if f_shutdown_pending then
+        begin
+            cancel_modal_forms;
+        end;
+
+        exit;
+    end;
+
+    if f_shutdown_pending then
+    begin
+        f_exit_requested := true;
+        Close;
+        exit;
+    end;
+
     if nc_client_activation_requested then
     begin
         show_main_window;
@@ -4048,6 +4172,17 @@ begin
 
     on_form_resize(self);
     cleanup_delivered_tasks;
+
+    if f_retiring_engines.Count > 0 then
+    begin
+        reap_retired_engines(false);
+
+        if f_sync_start_pending and (f_retiring_engines.Count = 0) then
+        begin
+            f_sync_start_pending := false;
+            start_sync;
+        end;
+    end;
 
     if Assigned(f_sync_engine) then
     begin
@@ -4080,8 +4215,77 @@ end;
 
 procedure Tnc_main_form.on_query_end_session(var cancel : Boolean);
 begin
-    f_exit_requested := true;
+    { Another program may still cancel the shutdown, so nothing changes
+      here; on_end_session runs only when the session really ends. }
     cancel := false;
+end;
+
+procedure Tnc_main_form.on_end_session(sender : TObject);
+begin
+    { Windows ends the process soon after this returns. Sync state is saved
+      as it changes, so the engines are only asked to stop; the Restart
+      Manager (installer, updates) also sees the client exit promptly. }
+    f_exit_requested := true;
+    stop_sync;
+    Close;
+end;
+
+procedure Tnc_main_form.show_error_dialog(message_text : string);
+begin
+    Inc(f_modal_depth);
+    try
+        MessageDlg(message_text, mtError, [mbOK], 0);
+    finally
+        Dec(f_modal_depth);
+    end;
+end;
+
+function Tnc_main_form.show_confirm_dialog(message_text : string) : Boolean;
+begin
+    Inc(f_modal_depth);
+    try
+        result := MessageDlg(message_text, mtConfirmation, [mbYes, mbNo],
+            0) = mrYes;
+    finally
+        Dec(f_modal_depth);
+    end;
+end;
+
+function Tnc_main_form.confirm_certificate(task : Tnc_http_task) : Boolean;
+begin
+    Inc(f_modal_depth);
+    try
+        result := nc_confirm_server_certificate(self, server_base_url,
+            current_certificate_pin_sha256, task.response.certificate_sha256,
+            task.response.certificate_subject,
+            task.response.certificate_issuer,
+            task.response.certificate_info, f_certificate_verification_error,
+            is_cn);
+    finally
+        Dec(f_modal_depth);
+    end;
+
+    { A shutdown that cancelled the dialog is not a rejection by the user. }
+    if f_shutdown_pending then
+    begin
+        result := false;
+    end;
+end;
+
+{ Ends open LCL dialogs (such as the certificate review) as cancelled.
+  Native message boxes cannot be closed this way; they keep the pending
+  shutdown waiting until the user answers them. }
+procedure Tnc_main_form.cancel_modal_forms;
+var
+    index : Integer;
+begin
+    for index := Screen.CustomFormCount - 1 downto 0 do
+    begin
+        if fsModal in Screen.CustomForms[index].FormState then
+        begin
+            Screen.CustomForms[index].ModalResult := mrCancel;
+        end;
+    end;
 end;
 
 procedure Tnc_main_form.on_tray_open_click(sender : TObject);

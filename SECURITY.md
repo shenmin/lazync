@@ -45,7 +45,13 @@ report.
 - Stable server, account, and folder binding IDs prevent URL aliases or a
   nonempty local folder from silently changing identity.
 - Web sessions use `HttpOnly`, `SameSite=Strict` cookies and CSRF validation.
-  Reverse-proxy deployments set `web_secure_cookie=1`.
+  Reverse-proxy deployments set `web_secure_cookie=1` and list the proxy in
+  `trusted_proxies` so sign-in limits apply per client address.
+- Sign-in failures are limited per username and address and per address;
+  concurrent password checks are capped. Tokens, salts, and identifiers come
+  from the operating system CSPRNG and fail closed when it is unavailable.
+- The HTTP reader bounds headers, validates `Content-Length`, authenticates
+  before reading request bodies, and rejects truncated or slow bodies.
 - Non-loopback traffic uses certificate-validated HTTPS.
 - A reverse-proxy deployment keeps the Lazync HTTP listener on loopback.
 - Server files are plaintext; disk/NAS encryption and physical security remain

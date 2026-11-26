@@ -176,10 +176,33 @@ function New-StatusBitmap {
     return $bitmap
 }
 
+function Get-ProductIconSourcePath {
+    param(
+        [Parameter(Mandatory = $true)][int]$TargetSize,
+        [Parameter(Mandatory = $true)][string]$ProductIconDirectory
+    )
+
+    foreach ($sourceSize in @(16, 32, 48, 256)) {
+        if ($sourceSize -lt $TargetSize) {
+            continue
+        }
+
+        $sourcePath = Join-Path $ProductIconDirectory `
+            "lazync-icon-${sourceSize}.png"
+        if (!(Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+            throw "The Lazync ${sourceSize}px product icon is missing: $sourcePath"
+        }
+
+        return $sourcePath
+    }
+
+    throw "No Lazync product icon is large enough for ${TargetSize}px output."
+}
+
 function New-FolderBitmap {
     param(
         [Parameter(Mandatory = $true)][int]$Size,
-        [Parameter(Mandatory = $true)][string]$ProductIconPath
+        [Parameter(Mandatory = $true)][string]$ProductIconDirectory
     )
 
     $bitmap = [System.Drawing.Bitmap]::new(
@@ -208,23 +231,27 @@ function New-FolderBitmap {
     # Use the same dark product icon as the executable. Keep it on the
     # lower-right so Explorer can still render sync state on the lower-left.
     $badgeSize = [int]([Math]::Max(7, [Math]::Round($Size * 0.44)))
-    $badgeInset = [single]([Math]::Max(0.25, $Size * 0.015))
-    $badge = [System.Drawing.RectangleF]::new(
-        [single]($Size - $badgeInset - $badgeSize),
-        [single]($Size - $badgeInset - $badgeSize),
-        [single]$badgeSize,
-        [single]$badgeSize)
-    $productIcon = [System.Drawing.Icon]::new(
-        $ProductIconPath,
+    $badgeInset = [int]([Math]::Max(1, [Math]::Round($Size * 0.015)))
+    $badge = [System.Drawing.Rectangle]::new(
+        $Size - $badgeInset - $badgeSize,
+        $Size - $badgeInset - $badgeSize,
         $badgeSize,
         $badgeSize)
-    $productBitmap = $productIcon.ToBitmap()
+    $productIconSourcePath = Get-ProductIconSourcePath `
+        -TargetSize $badgeSize `
+        -ProductIconDirectory $ProductIconDirectory
+    $productBitmap = [System.Drawing.Bitmap]::new($productIconSourcePath)
     try {
+        if (($productBitmap.Width -lt $badgeSize) -or
+            ($productBitmap.Height -lt $badgeSize)) {
+            throw "The product icon cannot be enlarged for folder artwork: " +
+                "$productIconSourcePath"
+        }
+
         $graphics.DrawImage($productBitmap, $badge)
     }
     finally {
         $productBitmap.Dispose()
-        $productIcon.Dispose()
     }
 
     $graphics.Dispose()
@@ -237,21 +264,21 @@ function Write-MultiSizeIcon {
         [Parameter(Mandatory = $true)][ValidateSet(
             "synced", "uploading", "error", "folder")]
         [string]$Kind,
-        [string]$ProductIconPath = ""
+        [string]$ProductIconDirectory = ""
     )
 
-    $sizes = @(16, 20, 24, 32, 48, 64, 256)
+    $sizes = @(16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
     $images = [System.Collections.Generic.List[byte[]]]::new()
 
     foreach ($size in $sizes) {
         if ($Kind -eq "folder") {
-            if ([string]::IsNullOrWhiteSpace($ProductIconPath)) {
-                throw "The Lazync product icon is required for the folder icon."
+            if ([string]::IsNullOrWhiteSpace($ProductIconDirectory)) {
+                throw "The Lazync product icon directory is required for the folder icon."
             }
 
             $bitmap = New-FolderBitmap `
                 -Size $size `
-                -ProductIconPath $ProductIconPath
+                -ProductIconDirectory $ProductIconDirectory
         }
         else {
             $bitmap = New-StatusBitmap -Size $size -Kind $Kind
@@ -344,12 +371,12 @@ foreach ($kind in @("synced", "uploading", "error")) {
         -Kind $kind
 }
 
-$productIconPath = Join-Path $PSScriptRoot "..\assets\logo\lazync-client.ico"
-if (!(Test-Path -LiteralPath $productIconPath -PathType Leaf)) {
-    throw "The Lazync product icon is missing: $productIconPath"
+$productIconDirectory = Join-Path $PSScriptRoot "..\assets\logo\png"
+if (!(Test-Path -LiteralPath $productIconDirectory -PathType Container)) {
+    throw "The Lazync product icon directory is missing: $productIconDirectory"
 }
 
 Write-MultiSizeIcon `
     -Path (Join-Path $resolvedOutputDir "lazync-folder.ico") `
     -Kind "folder" `
-    -ProductIconPath $productIconPath
+    -ProductIconDirectory $productIconDirectory

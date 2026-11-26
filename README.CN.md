@@ -111,6 +111,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 `
   -OpenSslBinDir "C:\Program Files\Git\mingw64\bin"
 ```
 
+如需同时生成安装程序和便携包，请安装 Inno Setup 6 后运行 `scripts/package_windows.ps1`，详见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+
 便携版客户端生成到 `build/windows/client`。运行 `lazync_client.exe`，填写 HTTPS 服务端地址、账号和一个空目录或可安全恢复的 Lazync 托管目录。资源管理器角标为可选功能，注册方法参见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ## 安全模型
@@ -131,7 +133,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 `
 - 本地删除和本地重命名向服务端传播；
 - 自动生成冲突副本，以及完整的离线多设备冲突处理；
 - 在桌面界面同时启用多个账号或多个托管目录；
-- 二进制差量传输、Windows 安装程序和自动更新。
+- 二进制差量传输和自动更新。
+
+本地删除和重命名目前不会传到服务端，并且会被客户端撤销：
+
+- 在本地删除的文件会在几秒内重新下载；
+- 在本地删除的文件夹最迟在下一次完整校验时恢复（每 15 分钟一次，每次启动时也会执行）；
+- 在本地重命名时，新名称作为新文件上传，旧名称会重新下载，本地和服务端都会同时存在两个名称。
+
+需要删除或重命名已同步的内容时，请使用 Web 文件管理页面，客户端随后会把变化同步到本地。本地移动或重命名不会丢失数据（两个名称都保留一份），多出的副本请通过 Web 页面删除。
 
 修改后的文件仍需完整传输，但上传和下载中断后可以续传。桌面协议允许最大 2 TB 的单个文件和每个绑定最多 50 万个文件；实际能力还取决于 NAS、文件系统、网络、版本保留策略和目录结构。详见[容量与传输限制](docs/LIMITS.md)。
 

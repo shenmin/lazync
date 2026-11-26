@@ -137,6 +137,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 `
   -OpenSslBinDir "C:\Program Files\Git\mingw64\bin"
 ```
 
+To build the installer and portable package as well, install Inno Setup 6
+and run `scripts/package_windows.ps1`; see
+[`packaging/windows/README.md`](packaging/windows/README.md).
+
 The portable client is written to `build/windows/client`. Run
 `lazync_client.exe`, enter the HTTPS server URL, account credentials, and an
 empty or reusable Lazync-managed folder. Explorer overlays are optional; their
@@ -166,7 +170,21 @@ The following are not implemented yet:
 - automatic conflict-copy creation and complete offline multi-device conflict
   resolution;
 - multiple active accounts or managed folders in the desktop UI;
-- binary delta transfer, a Windows installer, and automatic updates.
+- binary delta transfer and automatic updates.
+
+Local deletions and renames are not sent to the server yet, and the client
+currently undoes them:
+
+- a file deleted locally is downloaded again within seconds;
+- a folder deleted locally is restored at the latest by the next full check
+  (every 15 minutes, and at every start);
+- a local rename uploads the new name as a new file and downloads the old name
+  again, so both names then exist locally and on the server.
+
+To delete or rename synchronized items, use the Web file manager; the client
+then applies the change locally. Moving or renaming a file is safe in that a
+copy is kept under both names, but delete the unwanted copy through the Web
+page.
 
 Changed files are transferred in full, although interrupted uploads and
 downloads resume. The desktop protocol allows a single file up to 2 TB and a

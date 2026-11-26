@@ -9,6 +9,11 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.ps1 text eol=crlf
+packaging/standalone/lazyncctl text eol=lf
+VERSION text eol=lf
+
+# Kept byte for byte with the pinned upstream file.
+packaging/windows/languages/*.isl -text
 
 *.ico binary
 *.png binary

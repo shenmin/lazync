@@ -35,6 +35,8 @@ type
         f_meta_path : string;
         f_next_sequence : Int64;
         f_offsets : array of Int64;
+        f_recover_at : QWord;
+        f_recover_delay_ms : Integer;
         f_retained_records : Integer;
         f_stream : TFileStream;
         f_temp_path : string;
@@ -44,15 +46,20 @@ type
         procedure initialize_epoch_unlocked;
         procedure initialize_log_unlocked;
         procedure load_index_unlocked;
+        procedure mark_unhealthy_unlocked;
+        function try_recover_unlocked : Boolean;
         function parse_cursor_unlocked(cursor : string;
             out sequence : Int64) : Boolean;
         procedure record_change_unlocked(kind : Tnc_library_change_kind;
             relative_path : string; source_path : string);
     public
+        { After a failed write the journal stays unhealthy for
+          recover_delay_ms and then restarts under a new epoch. }
         constructor create(meta_path : string; temp_path : string;
             max_records : Integer = nc_change_journal_max_records;
             retained_records : Integer =
-            nc_change_journal_retained_records);
+            nc_change_journal_retained_records;
+            recover_delay_ms : Integer = 30000);
         destructor destroy; override;
         procedure initialize;
         procedure record_change(kind : Tnc_library_change_kind;
@@ -90,7 +97,7 @@ end;
 
 constructor Tnc_change_journal.create(meta_path : string;
     temp_path : string; max_records : Integer;
-    retained_records : Integer);
+    retained_records : Integer; recover_delay_ms : Integer);
 begin
     inherited Create;
 
@@ -113,6 +120,8 @@ begin
     f_first_sequence := 1;
     f_next_sequence := 1;
     f_healthy := false;
+    f_recover_at := 0;
+    f_recover_delay_ms := recover_delay_ms;
 end;
 
 procedure Tnc_change_journal.compact_log_unlocked;
@@ -365,6 +374,57 @@ begin
     end;
 end;
 
+procedure Tnc_change_journal.mark_unhealthy_unlocked;
+begin
+    f_healthy := false;
+    f_recover_at := GetTickCount64 + QWord(f_recover_delay_ms);
+
+    { Events are being lost from now on. Without an epoch file a restart
+      before recovery begins a new epoch, so saved cursors cannot continue
+      past the gap. Best effort: the storage may be failing. }
+    try
+        SysUtils.DeleteFile(nc_join_path(ExtractFileDir(f_journal_path),
+            'epoch'));
+    except
+    end;
+end;
+
+{ Restarts the journal under a new epoch after a write failure. Events were
+  lost while it was unhealthy, so every existing cursor must become invalid;
+  a new epoch makes clients take a complete snapshot and continue from the
+  new cursor. }
+function Tnc_change_journal.try_recover_unlocked : Boolean;
+begin
+    result := false;
+
+    try
+        if not Assigned(f_stream) then
+        begin
+            initialize_log_unlocked;
+        end;
+
+        f_epoch := nc_make_unique_id;
+        nc_write_string_file_atomic(nc_join_path(ExtractFileDir(
+            f_journal_path), 'epoch'), f_temp_path,
+            RawByteString(f_epoch + LineEnding));
+        f_stream.Size := Length(nc_change_log_magic);
+
+        if not FileFlush(f_stream.Handle) then
+        begin
+            nc_raise_error(nc_error_storage_failure,
+                'Unable to flush the restarted change journal.');
+        end;
+
+        SetLength(f_offsets, 0);
+        f_first_sequence := f_next_sequence;
+        f_stream.Position := f_stream.Size;
+        f_healthy := true;
+        result := true;
+    except
+        mark_unhealthy_unlocked;
+    end;
+end;
+
 procedure Tnc_change_journal.record_change_unlocked(
     kind : Tnc_library_change_kind; relative_path : string;
     source_path : string);
@@ -378,7 +438,10 @@ var
 begin
     if not f_healthy then
     begin
-        exit;
+        if (GetTickCount64 < f_recover_at) or (not try_recover_unlocked) then
+        begin
+            exit;
+        end;
     end;
 
     path_length := Length(relative_path);
@@ -389,30 +452,42 @@ begin
 
     if (path_length = 0) or (record_length > nc_change_max_record_bytes) then
     begin
-        f_healthy := false;
+        mark_unhealthy_unlocked;
         exit;
     end;
 
     sequence := f_next_sequence;
     event_kind := Ord(kind);
     record_offset := f_stream.Size;
-    f_stream.Position := record_offset;
-    f_stream.WriteBuffer(record_length, SizeOf(record_length));
-    f_stream.WriteBuffer(sequence, SizeOf(sequence));
-    f_stream.WriteBuffer(event_kind, SizeOf(event_kind));
-    f_stream.WriteBuffer(path_length, SizeOf(path_length));
-    f_stream.WriteBuffer(source_length, SizeOf(source_length));
-    f_stream.WriteBuffer(Pointer(relative_path)^, path_length);
 
-    if source_length > 0 then
-    begin
-        f_stream.WriteBuffer(Pointer(source_path)^, source_length);
-    end;
+    try
+        f_stream.Position := record_offset;
+        f_stream.WriteBuffer(record_length, SizeOf(record_length));
+        f_stream.WriteBuffer(sequence, SizeOf(sequence));
+        f_stream.WriteBuffer(event_kind, SizeOf(event_kind));
+        f_stream.WriteBuffer(path_length, SizeOf(path_length));
+        f_stream.WriteBuffer(source_length, SizeOf(source_length));
+        f_stream.WriteBuffer(Pointer(relative_path)^, path_length);
 
-    if not FileFlush(f_stream.Handle) then
-    begin
-        f_stream.Size := record_offset;
-        f_healthy := false;
+        if source_length > 0 then
+        begin
+            f_stream.WriteBuffer(Pointer(source_path)^, source_length);
+        end;
+
+        if not FileFlush(f_stream.Handle) then
+        begin
+            nc_raise_error(nc_error_storage_failure,
+                'Unable to flush the change journal.');
+        end;
+    except
+        { Drop the partial record so later appends stay readable. }
+        try
+            f_stream.Size := record_offset;
+            f_stream.Position := record_offset;
+        except
+        end;
+
+        mark_unhealthy_unlocked;
         exit;
     end;
 
@@ -435,7 +510,7 @@ begin
         try
             record_change_unlocked(kind, relative_path, source_path);
         except
-            f_healthy := false;
+            mark_unhealthy_unlocked;
         end;
     finally
         f_lock.Release;
@@ -524,6 +599,14 @@ begin
     result := false;
     f_lock.Acquire;
     try
+        { A server that only answers reads also leaves the unhealthy state,
+          so clients stop taking a full snapshot on every poll. }
+        if (not f_healthy) and (f_recover_at <> 0) and
+            (GetTickCount64 >= f_recover_at) then
+        begin
+            try_recover_unlocked;
+        end;
+
         next_cursor := current_cursor_unlocked;
 
         if (not f_healthy) or

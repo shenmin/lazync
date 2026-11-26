@@ -62,7 +62,10 @@ No authentication is required. Example response:
   "status": "ok",
   "app": "Lazync",
   "version": "0.1.0-dev",
+  "build_commit": "0123456789abcdef0123456789abcdef01234567",
+  "build_dirty": false,
   "protocol_version": 1,
+  "storage_schema_version": 1,
   "instance_id": "0123456789abcdef0123456789abcdef"
 }
 ```
@@ -70,6 +73,12 @@ No authentication is required. Example response:
 `instance_id` is a stable, non-secret identity stored in the managed library.
 Clients use it to recognize one server behind different LAN and WAN URLs. The
 response intentionally does not expose storage paths or configuration.
+
+`version` is the semantic product version. `build_commit` and `build_dirty`
+identify the exact build; official packages must have a known commit and
+`build_dirty: false`. `protocol_version` describes HTTP compatibility, while
+`storage_schema_version` describes the on-disk library format. They advance
+independently.
 
 ## Login
 
@@ -97,8 +106,18 @@ Successful response:
 ```
 
 Invalid credentials return `401` with the same message for unknown users and
-wrong passwords. Five failures for one normalized username and source address
-within five minutes return `429 rate_limited` and `Retry-After: 300`.
+wrong passwords. Five failures for one normalized username and source address,
+or 30 failures from one source address across all usernames, within five
+minutes return `429 rate_limited` and `Retry-After: 300`. The server also
+answers `429` while four password checks are already running, so password
+hashing cannot be used to exhaust the CPU. Device refresh and revocation return
+`429` after 30 failed attempts from one source address within five minutes;
+clients keep their device credential and retry later.
+
+Behind a reverse proxy, the source address is the proxy unless the proxy is
+listed in `trusted_proxies`. For a listed proxy, Lazync reads
+`X-Forwarded-For` from the right and uses the first address that is not itself
+a trusted proxy; entries further left are client supplied and ignored.
 
 Passwords created or changed in the Web UI must contain at least 8 valid UTF-8
 characters and no more than 512 UTF-8 bytes. An 8-character ASCII password
@@ -245,9 +264,10 @@ Parameters:
 
 | Name | Default | Limit | Meaning |
 | --- | ---: | ---: | --- |
-| `offset` | `0` | non-negative integer | Sorted result offset |
+| `after` | absent | normalized relative path or empty | Key-based paging: return paths that sort after this one |
+| `offset` | `0` | non-negative integer | Sorted result offset; ignored when `after` is present |
 | `limit` | `200` | `1..1000` | Page size |
-| `include_hash` | `0` | `0`, `1`, `true` | Include SHA-256; adds file I/O |
+| `include_hash` | `0` | `0`, `1`, `true` | Include SHA-256; served from the persistent hash index when the file is unchanged |
 
 Example:
 
@@ -274,9 +294,34 @@ safety limit is exceeded.
 
 The first page after a server start or library mutation rebuilds a shared,
 sorted file/directory path cache with one tree walk. Subsequent pages use index
-slices, and permission-filtered pages use merged path ranges. Clients should
-still page sequentially and must not assume that an offset snapshot remains
-stable across concurrent writes.
+slices, and permission-filtered pages use merged path ranges.
+
+Offsets shift when files are created or deleted between pages. Clients that
+read the whole list should page by key instead: send `after=` (empty) for the
+first page, then `after=<next_after>` until `has_more` is `false`. Paths are
+ordered by byte-wise comparison of their UTF-8 form. A key-based response
+replaces `offset` with the request's `after`, the next cursor and `has_more`:
+
+```json
+{
+  "ok": true,
+  "after": "",
+  "next_after": "Documents/readme.txt",
+  "has_more": true,
+  "limit": 1000,
+  "total": 5210,
+  "sync_scope_version": 1,
+  "read_roots": ["*"],
+  "files": [ ... ]
+}
+```
+
+Entries that exist for the whole listing are returned exactly once. A file
+created or deleted while the list is read may or may not appear; sync clients
+take a change-log cursor before the listing and apply those changes from the
+change log. `total` is informational and can change between pages. A page may
+hold fewer entries than `limit`, or none, while `has_more` is `true`, when files
+are deleted while the page is read.
 
 `sync_scope_version: 1` declares that the paginated result is complete for the
 listed `read_roots`. A regular account receives its normalized readable grant
@@ -334,8 +379,9 @@ GET /api/v1/directories/list?offset=0&limit=200
 Authorization: Bearer SESSION_TOKEN
 ```
 
-`offset` and `limit` use the same bounds as the file list. Results contain all
-live directories, including empty directories, in sorted relative-path order:
+`after`, `offset` and `limit` work as in the file list, including the
+key-based `next_after`/`has_more` response. Results contain all live
+directories, including empty directories, in sorted relative-path order:
 
 ```json
 {
@@ -394,8 +440,13 @@ then continue from that cursor. Permission changes are also reconciled through
 that periodic snapshot because they do not create file-change events.
 
 The append-only journal compacts after 1,000,000 records and retains the newest
-500,000. `journal_healthy: false` requires complete snapshot fallback; clients
-must rate-limit that fallback rather than repeatedly requesting full lists.
+500,000. If a journal write fails, the partial record is removed and the
+journal reports `journal_healthy: false`; every poll then answers
+`reset_required: true`. About 30 seconds later the next change restarts the
+journal under a new epoch, which invalidates all earlier cursors because
+events were lost in between. Clients must answer `reset_required` with a
+complete snapshot but rate-limit it (the Lazync client takes at most one such
+snapshot per minute) rather than repeatedly requesting full lists.
 
 ## Create Directory
 
@@ -677,9 +728,18 @@ directory must be empty.
 - Desktop resumable transfers accept files through configured
   `max_file_bytes`, which defaults to 2,000,000,000,000 bytes. Each upload
   request is bounded by `max_chunk_bytes`, default 8 MiB.
-- Compatibility whole-file API and Web multipart requests remain buffered by
-  FCL-Web and are separately bounded by `max_upload_bytes`, default 256 MiB.
+- Compatibility whole-file API and Web multipart requests are buffered in
+  memory and separately bounded by `max_upload_bytes`, default 256 MiB.
   Multipart framing counts toward that request-body limit.
+- The request line and each header line are limited to 8 KiB, a request to 64
+  headers and 64 KiB of header data, and the headers must arrive within 30
+  seconds (`431` or `408` otherwise). `Content-Length` must be a plain decimal
+  number; `Transfer-Encoding`, folded headers, and conflicting duplicate
+  lengths return `400`. Bodies are read only after authentication succeeds:
+  public endpoints accept 64 KiB, other authenticated requests 1 MiB, chunk
+  uploads `max_chunk_bytes`, and whole-file or Web uploads `max_upload_bytes`.
+  After 60 seconds, a body arriving slower than 1 KiB/s returns `408`. While
+  the server is stopping, requests receive `503`.
 - Management-client text responses are capped at 8 MiB.
 - Short sessions are server-memory state, but bound clients obtain a new one
   from their persistent revocable device credential after a server restart.

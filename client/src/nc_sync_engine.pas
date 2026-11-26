@@ -41,7 +41,10 @@ type
         nc_sync_directory_downloaded,
         nc_sync_conflict,
         nc_sync_error,
-        nc_sync_stopped
+        nc_sync_stopped,
+        { A local entry that cannot be synchronized, such as a name the
+          server's path rules reject. It is reported once per run. }
+        nc_sync_skipped
     );
 
     Tnc_sync_event = record
@@ -60,6 +63,24 @@ type
         f_ca_file : string;
         f_certificate_pin_sha256 : string;
         f_active_transfers : TStringList;
+        { Remote file changes that arrived while the same path was being
+          transferred; they are rechecked once the transfer has finished. }
+        f_deferred_remote_changes : TStringList;
+        { Known remote and synchronized paths keyed by their case-folded form
+          (key #1 path). Windows treats paths that differ only in letter case
+          as one file, so local names are mapped onto these spellings. }
+        f_case_paths : TStringList;
+        f_reported_skipped_paths : TStringList;
+        { Hashes of local files that differ from the server, keyed by path
+          and valid while size and modification time are unchanged, so an
+          unresolved conflict is not rehashed on every full scan. }
+        f_local_hash_cache : TStringList;
+        f_scan_failures : Integer;
+        f_scan_retry_at : QWord;
+        { Set when the change log could not continue from the saved cursor
+          (it was restarted, expired, or is unhealthy). A snapshot follows,
+          at most once a minute. }
+        f_reset_scan_pending : Boolean;
         f_directory_state : TStringList;
         f_download_job_head : Integer;
         f_download_jobs : TList;
@@ -122,6 +143,7 @@ type
         function file_signature(size : Int64; modified : Int64) : string;
         function failure_is_waiting(relative_path : string;
             signature : string) : Boolean;
+        function failure_pending(relative_path : string) : Boolean;
         function fetch_remote_files(http_client : Tnc_http_client;
             read_roots : TStrings;
             out sync_scope_known : Boolean) : TStringList;
@@ -134,6 +156,22 @@ type
         procedure load_state;
         function local_path_is_current(relative_path : string) : Boolean;
         function pop_transfer_job(kind : Tnc_transfer_kind) : TObject;
+        function transfer_cancelled : Boolean;
+        procedure run_scheduled_scan(http_client : Tnc_http_client);
+        procedure remember_case_path(relative_path : string);
+        procedure forget_case_path(relative_path : string);
+        procedure report_skipped_path(raw_path : string; message : string);
+        function cached_local_hash(relative_path : string; file_path : string;
+            size : Int64; modified : Int64) : string;
+        procedure rebuild_case_paths(remote_files : TStringList;
+            remote_directories : TStringList; skipped_remote : TStringList);
+        function canonical_path(relative_path : string) : string;
+        procedure canonicalize_local_lists(files : TStringList;
+            directories : TStringList);
+        function apply_remote_change_file(relative_path : string;
+            action : string; http_client : Tnc_http_client) : Boolean;
+        procedure process_deferred_remote_changes(
+            http_client : Tnc_http_client);
         procedure poll_remote_changes(http_client : Tnc_http_client);
         procedure process_local_changes(http_client : Tnc_http_client);
         procedure process_remote_change_file(relative_path : string;
@@ -206,7 +244,12 @@ const
     nc_sync_retry_delay_ms = 30000;
     nc_sync_conflict_retry_delay_ms = 300000;
     nc_sync_full_reconcile_interval_ms = 900000;
+    nc_sync_reset_scan_interval_ms = 60000;
     nc_sync_loop_interval_ms = 100;
+    { A changed file is uploaded only after its size and modification time
+      have stayed the same for this long and no other program has it open
+      for writing. }
+    nc_sync_stable_file_ms = 2000;
     nc_sync_state_save_interval_ms = 30000;
     nc_sync_download_partial_retention_days = 7;
 
@@ -233,9 +276,17 @@ type
         size : Int64;
     end;
 
+    Tnc_local_hash_item = class
+    public
+        size : Int64;
+        modified : Int64;
+        content_hash : string;
+    end;
+
     Tnc_sync_pending_item = class
     public
         signature : string;
+        changed_at : QWord;
     end;
 
     Tnc_sync_remote_item = class
@@ -247,6 +298,9 @@ type
 
     Tnc_sync_failure_item = class
     public
+        { Consecutive failures of the same version; each doubles the delay
+          up to the full reconciliation interval. }
+        attempts : Integer;
         retry_at : QWord;
         signature : string;
     end;
@@ -277,11 +331,177 @@ type
         final_hash : string;
         final_size : Int64;
         final_modified : Int64;
+        { The local file was written while it was being uploaded; it is
+          queued again once stable instead of being reported. }
+        local_changed : Boolean;
+        { The remote file was replaced while it was being downloaded; its
+          new version is fetched instead of reporting a conflict. }
+        remote_changed : Boolean;
         destructor destroy; override;
     end;
 
 function nc_sync_error_connection_failure(err : Tnc_error) : Boolean;
     forward;
+
+{ True when the path still names the file with this fingerprint. An upload
+  handle allows other programs to replace the file under its name. }
+function nc_path_has_fingerprint(file_path : string;
+    fingerprint : string) : Boolean;
+var
+    current_fingerprint : string;
+    current_modified : Int64;
+    current_size : Int64;
+    current_stream : THandleStream;
+begin
+    result := false;
+
+    try
+        current_stream := nc_open_shared_read_stream(file_path);
+    except
+        exit;
+    end;
+
+    try
+        result := nc_handle_fingerprint(current_stream.Handle,
+            current_fingerprint, current_size, current_modified) and
+            (current_fingerprint = fingerprint);
+    finally
+        current_stream.Free;
+    end;
+end;
+
+{ Advances a remote listing. Current servers page by path (after=), which
+  stays consistent while other devices add or remove files. An older server
+  ignores after= and pages by offset; its total must then stay unchanged.
+  Returns true when another page must be fetched. }
+function nc_listing_next_page(page : TJSONObject; page_count : Integer;
+    first_page : Boolean; list_name : string; var use_after : Boolean;
+    var after_path : string; var offset : Integer;
+    var total_count : Integer; page_total : Integer) : Boolean;
+var
+    message : string;
+    next_after : string;
+    normalized_path : string;
+begin
+    if first_page and use_after and (page.Find('next_after') = nil) then
+    begin
+        use_after := false;
+    end;
+
+    if use_after then
+    begin
+        next_after := page.Get('next_after', '');
+        result := page.Get('has_more', false);
+
+        if result and ((next_after = '') or
+            (nc_check_relative_path(next_after, normalized_path, message) <>
+            nc_path_ok) or (normalized_path <> next_after) or
+            (CompareStr(next_after, after_path) <= 0)) then
+        begin
+            raise Exception.Create('Remote ' + list_name +
+                ' list did not advance.');
+        end;
+
+        after_path := next_after;
+        exit;
+    end;
+
+    if total_count < 0 then
+    begin
+        total_count := page_total;
+    end
+    else if page_total <> total_count then
+    begin
+        raise Exception.Create('Remote ' + list_name +
+            ' list changed while it was being read.');
+    end;
+
+    if (page_count = 0) and (offset < total_count) then
+    begin
+        raise Exception.Create('Remote ' + list_name +
+            ' list ended before the reported total.');
+    end;
+
+    Inc(offset, page_count);
+    result := offset < total_count;
+end;
+
+const
+    { Each request asks for a bounded range, so a cancelled or failed
+      transfer loses at most one chunk and progress is checked between
+      requests. }
+    nc_download_chunk_bytes = 33554432;
+
+type
+    { Appends downloaded bytes to the part file and to the running hash, and
+      stops the transfer as soon as the engine shuts down. }
+    Tnc_download_sink = class(TStream)
+    private
+        f_cancel_query : Tnc_hash_cancel_query;
+        f_target : TStream;
+    protected
+        function GetSize : Int64; override;
+        procedure SetSize(const new_size : Int64); override;
+    public
+        context : Tnc_sha256_context;
+        constructor create(target : TStream;
+            cancel_query : Tnc_hash_cancel_query);
+        function Read(var buffer; count : LongInt) : LongInt; override;
+        function Seek(const offset : Int64;
+            origin : TSeekOrigin) : Int64; override;
+        function Write(const buffer; count : LongInt) : LongInt; override;
+    end;
+
+constructor Tnc_download_sink.create(target : TStream;
+    cancel_query : Tnc_hash_cancel_query);
+begin
+    inherited Create;
+    f_target := target;
+    f_cancel_query := cancel_query;
+    nc_sha256_init(context);
+end;
+
+function Tnc_download_sink.GetSize : Int64;
+begin
+    result := f_target.Size;
+end;
+
+procedure Tnc_download_sink.SetSize(const new_size : Int64);
+begin
+    f_target.Size := new_size;
+end;
+
+function Tnc_download_sink.Read(var buffer; count : LongInt) : LongInt;
+begin
+    result := f_target.Read(buffer, count);
+end;
+
+function Tnc_download_sink.Seek(const offset : Int64;
+    origin : TSeekOrigin) : Int64;
+begin
+    result := f_target.Seek(offset, origin);
+end;
+
+function Tnc_download_sink.Write(const buffer; count : LongInt) : LongInt;
+begin
+    if Assigned(f_cancel_query) and f_cancel_query() then
+    begin
+        raise EAbort.Create('The download was cancelled.');
+    end;
+
+    if (f_target.Position <> Int64(context.total_len)) or
+        (f_target.Position <> f_target.Size) then
+    begin
+        raise EStreamError.Create('Download data must be appended in order.');
+    end;
+
+    result := f_target.Write(buffer, count);
+
+    if result > 0 then
+    begin
+        nc_sha256_update(context, PByte(@buffer), result);
+    end;
+end;
 
 destructor Tnc_transfer_result_item.destroy;
 begin
@@ -324,6 +544,8 @@ begin
         result_item.final_hash := '';
         result_item.final_size := 0;
         result_item.final_modified := 0;
+        result_item.local_changed := false;
+        result_item.remote_changed := false;
         try
             try
                 if f_kind = nc_transfer_upload then
@@ -339,9 +561,17 @@ begin
                 begin
                     result_item.error_message := sync_err.Message;
                     result_item.status_code := sync_err.http_status;
-                    result_item.conflict :=
-                        (sync_err.http_status = 409) or
+                    result_item.local_changed :=
+                        sync_err.code = 'local_changed';
+                    { A download is conditional on the version it started
+                      with; 412 means that version was replaced. }
+                    result_item.remote_changed :=
+                        (f_kind = nc_transfer_download) and
                         (sync_err.http_status = 412);
+                    result_item.conflict := (not result_item.local_changed) and
+                        (not result_item.remote_changed) and
+                        ((sync_err.http_status = 409) or
+                        (sync_err.http_status = 412));
                     result_item.connection_failure :=
                         nc_sync_error_connection_failure(sync_err);
                 end;
@@ -373,6 +603,15 @@ begin
         Tnc_sync_http_error(err).connection_failure;
 end;
 
+{ Stopping, going offline and an expired session concern the whole engine;
+  any other error while applying one change belongs to that path. }
+function nc_sync_error_stops_engine(err : Exception) : Boolean;
+begin
+    result := (err is EAbort) or ((err is Tnc_error) and
+        (nc_sync_error_connection_failure(Tnc_error(err)) or
+        (Tnc_error(err).http_status = 401)));
+end;
+
 function nc_search_record_modified(const search_rec : TSearchRec) : Int64;
 var
     timestamp : TTimeStamp;
@@ -381,9 +620,13 @@ begin
     result := Int64(timestamp.Date) * MSecsPerDay + timestamp.Time;
 end;
 
+{ Paths are identities, so lists compare them byte by byte. The default
+  locale-aware comparison can order or even equate different UTF-8 names
+  depending on the Windows code page. }
 procedure nc_initialize_path_list(list : TStringList);
 begin
     list.CaseSensitive := true;
+    list.UseLocale := false;
     list.Duplicates := dupError;
     list.Sorted := true;
 end;
@@ -439,6 +682,19 @@ begin
     f_upload_job_head := 0;
     f_download_job_head := 0;
     f_active_transfers := TStringList.Create;
+    f_deferred_remote_changes := TStringList.Create;
+    f_case_paths := TStringList.Create;
+    nc_initialize_path_list(f_case_paths);
+    f_case_paths.Duplicates := dupIgnore;
+    f_reported_skipped_paths := TStringList.Create;
+    nc_initialize_path_list(f_reported_skipped_paths);
+    f_local_hash_cache := TStringList.Create;
+    nc_initialize_path_list(f_local_hash_cache);
+    nc_initialize_path_list(f_deferred_remote_changes);
+    f_deferred_remote_changes.Duplicates := dupIgnore;
+    f_scan_failures := 0;
+    f_scan_retry_at := 0;
+    f_reset_scan_pending := false;
     f_directory_state := TStringList.Create;
     f_failures := TStringList.Create;
     f_filters := TStringList.Create;
@@ -532,6 +788,16 @@ begin
     f_failures.Free;
     f_directory_state.Free;
     f_active_transfers.Free;
+    f_deferred_remote_changes.Free;
+    f_case_paths.Free;
+    f_reported_skipped_paths.Free;
+
+    if Assigned(f_local_hash_cache) then
+    begin
+        clear_object_list(f_local_hash_cache);
+    end;
+
+    f_local_hash_cache.Free;
     f_upload_jobs.Free;
     f_download_jobs.Free;
     f_transfer_results.Free;
@@ -566,6 +832,7 @@ begin
     if result then
     begin
         f_directory_state.Add(relative_path);
+        remember_case_path(relative_path);
     end;
 end;
 
@@ -764,16 +1031,8 @@ begin
         f_download_worker.Terminate;
     end;
 
-    if Assigned(f_upload_worker) then
-    begin
-        f_upload_worker.WaitFor;
-    end;
-
-    if Assigned(f_download_worker) then
-    begin
-        f_download_worker.WaitFor;
-    end;
-
+    { Freeing waits for the thread; unlike WaitFor it also ends a worker
+      that was created but never started. }
     FreeAndNil(f_upload_worker);
     FreeAndNil(f_download_worker);
 end;
@@ -871,7 +1130,11 @@ var
     chunk_stream : TMemoryStream;
     content_hash : string;
     data : TJSONData;
-    file_stream : TFileStream;
+    file_stream : THandleStream;
+    fingerprint_after : string;
+    fingerprint_before : string;
+    fingerprint_modified : Int64;
+    fingerprint_size : Int64;
     http_client : Tnc_http_client;
     job : Tnc_transfer_job;
     json : TJSONObject;
@@ -890,115 +1153,58 @@ begin
     http_client := nil;
     chunk_stream := nil;
     data := nil;
+    upload_id := '';
     try
-        nc_assert_path_has_no_links(job.file_path);
-        file_stream := TFileStream.Create(job.file_path,
-            fmOpenRead or fmShareDenyWrite);
-
-        if file_stream.Size <> job.size then
-        begin
-            raise Tnc_error.create('sync_conflict',
-                'The local file changed before upload started.', 409);
-        end;
-
-        content_hash := nc_sha256_stream(file_stream);
-
-        if (job.expected_hash <> '!absent') and
-            (job.expected_hash = content_hash) then
-        begin
-            result_item.success := true;
-            result_item.transferred := false;
-            result_item.final_hash := content_hash;
-            result_item.final_size := job.size;
-            result_item.final_modified := job.modified;
-            exit;
-        end;
-
-        http_client := Tnc_http_client.create;
-        http_client.session_token := f_session_token;
-        http_client.ca_file := f_ca_file;
-        http_client.certificate_pin_sha256 :=
-            f_certificate_pin_sha256;
-        http_client.proxy_url := f_proxy_url;
-        json := TJSONObject.Create;
         try
-            json.Add('path', job.relative_path);
-            json.Add('size', job.size);
-            json.Add('sha256', content_hash);
-            json.Add('expected_current_hash', job.expected_hash);
-            response := http_client.post_json(f_server_url +
-                '/api/v1/uploads/start', RawByteString(json.AsJSON),
-                30000);
-        finally
-            json.Free;
-        end;
+            nc_assert_path_has_no_links(job.file_path);
+            { Other programs may keep writing, or save over the file, while a
+              long upload runs; a change is detected below and the file is
+              uploaded again once stable. }
+            file_stream := nc_open_shared_read_stream(job.file_path);
 
-        if not response.ok then
-        begin
-            raise Tnc_sync_http_error.create(response);
-        end;
-
-        response_content := response.body;
-        SetCodePage(response_content, CP_UTF8, false);
-        data := GetJSON(UTF8String(response_content));
-
-        if not (data is TJSONObject) then
-        begin
-            raise Exception.Create(
-                'Server returned an invalid upload session.');
-        end;
-
-        upload_id := LowerCase(TJSONObject(data).Get('upload_id', ''));
-        chunk_size := TJSONObject(data).Get('chunk_size', Int64(0));
-        received_bytes := TJSONObject(data).Get('received_bytes',
-            Int64(-1));
-
-        if (Length(upload_id) <> 32) or (chunk_size < 1) or
-            (chunk_size > 67108864) or (received_bytes < 0) or
-            (received_bytes > job.size) then
-        begin
-            raise Exception.Create(
-                'Server returned invalid resumable upload state.');
-        end;
-
-        FreeAndNil(data);
-        file_stream.Position := received_bytes;
-
-        while received_bytes < job.size do
-        begin
-            if Terminated then
+            if (not nc_handle_fingerprint(file_stream.Handle, fingerprint_before,
+                fingerprint_size, fingerprint_modified)) then
             begin
-                raise Exception.Create('Upload was stopped.');
+                fingerprint_before := '';
             end;
 
-            if chunk_size > job.size - received_bytes then
+            if file_stream.Size <> job.size then
             begin
-                SetLength(chunk, job.size - received_bytes);
-            end
-            else
-            begin
-                SetLength(chunk, chunk_size);
+                raise Tnc_error.create('local_changed',
+                    'The local file changed before upload started.', 0);
             end;
 
-            read_count := file_stream.Read(Pointer(chunk)^, Length(chunk));
+            content_hash := nc_sha256_stream(file_stream, @transfer_cancelled);
 
-            if read_count <> Length(chunk) then
+            if (job.expected_hash <> '!absent') and
+                (job.expected_hash = content_hash) then
             begin
-                raise Tnc_error.create('sync_conflict',
-                    'The local file changed while it was uploading.', 409);
+                result_item.success := true;
+                result_item.transferred := false;
+                result_item.final_hash := content_hash;
+                result_item.final_size := job.size;
+                result_item.final_modified := job.modified;
+                exit;
             end;
 
-            chunk_stream := TMemoryStream.Create;
-            chunk_stream.WriteBuffer(Pointer(chunk)^, Length(chunk));
-            chunk_stream.Position := 0;
-            chunk_hash := nc_sha256_stream(chunk_stream);
-            chunk_stream.Position := 0;
-            url := f_server_url + '/api/v1/uploads/chunk?id=' +
-                EncodeURLElement(upload_id) + '&offset=' +
-                IntToStr(received_bytes);
-            response := http_client.put_chunk(url, chunk_stream,
-                chunk_hash, 120000);
-            FreeAndNil(chunk_stream);
+            http_client := Tnc_http_client.create;
+            http_client.session_token := f_session_token;
+            http_client.ca_file := f_ca_file;
+            http_client.certificate_pin_sha256 :=
+                f_certificate_pin_sha256;
+            http_client.proxy_url := f_proxy_url;
+            json := TJSONObject.Create;
+            try
+                json.Add('path', job.relative_path);
+                json.Add('size', job.size);
+                json.Add('sha256', content_hash);
+                json.Add('expected_current_hash', job.expected_hash);
+                response := http_client.post_json(f_server_url +
+                    '/api/v1/uploads/start', RawByteString(json.AsJSON),
+                    30000);
+            finally
+                json.Free;
+            end;
 
             if not response.ok then
             begin
@@ -1009,53 +1215,159 @@ begin
             SetCodePage(response_content, CP_UTF8, false);
             data := GetJSON(UTF8String(response_content));
 
-            if not (data is TJSONObject) or
-                (TJSONObject(data).Get('upload_id', '') <> upload_id) or
-                (TJSONObject(data).Get('received_bytes', Int64(-1)) <>
-                received_bytes + Length(chunk)) then
+            if not (data is TJSONObject) then
             begin
                 raise Exception.Create(
-                    'Server returned an invalid chunk acknowledgement.');
+                    'Server returned an invalid upload session.');
             end;
 
-            Inc(received_bytes, Length(chunk));
+            upload_id := LowerCase(TJSONObject(data).Get('upload_id', ''));
+            chunk_size := TJSONObject(data).Get('chunk_size', Int64(0));
+            received_bytes := TJSONObject(data).Get('received_bytes',
+                Int64(-1));
+
+            if (Length(upload_id) <> 32) or (chunk_size < 1) or
+                (chunk_size > 67108864) or (received_bytes < 0) or
+                (received_bytes > job.size) then
+            begin
+                raise Exception.Create(
+                    'Server returned invalid resumable upload state.');
+            end;
+
             FreeAndNil(data);
+            file_stream.Position := received_bytes;
+
+            while received_bytes < job.size do
+            begin
+                if Terminated then
+                begin
+                    raise Exception.Create('Upload was stopped.');
+                end;
+
+                if chunk_size > job.size - received_bytes then
+                begin
+                    SetLength(chunk, job.size - received_bytes);
+                end
+                else
+                begin
+                    SetLength(chunk, chunk_size);
+                end;
+
+                read_count := file_stream.Read(Pointer(chunk)^, Length(chunk));
+
+                if read_count <> Length(chunk) then
+                begin
+                    raise Tnc_error.create('local_changed',
+                        'The local file changed while it was uploading.', 0);
+                end;
+
+                chunk_stream := TMemoryStream.Create;
+                chunk_stream.WriteBuffer(Pointer(chunk)^, Length(chunk));
+                chunk_stream.Position := 0;
+                chunk_hash := nc_sha256_stream(chunk_stream);
+                chunk_stream.Position := 0;
+                url := f_server_url + '/api/v1/uploads/chunk?id=' +
+                    EncodeURLElement(upload_id) + '&offset=' +
+                    IntToStr(received_bytes);
+                response := http_client.put_chunk(url, chunk_stream,
+                    chunk_hash, 120000);
+                FreeAndNil(chunk_stream);
+
+                if not response.ok then
+                begin
+                    raise Tnc_sync_http_error.create(response);
+                end;
+
+                response_content := response.body;
+                SetCodePage(response_content, CP_UTF8, false);
+                data := GetJSON(UTF8String(response_content));
+
+                if not (data is TJSONObject) or
+                    (TJSONObject(data).Get('upload_id', '') <> upload_id) or
+                    (TJSONObject(data).Get('received_bytes', Int64(-1)) <>
+                    received_bytes + Length(chunk)) then
+                begin
+                    raise Exception.Create(
+                        'Server returned an invalid chunk acknowledgement.');
+                end;
+
+                Inc(received_bytes, Length(chunk));
+                FreeAndNil(data);
+            end;
+
+            { Commit only the snapshot that was hashed: the file must not have
+              been written since it was opened, and no writer may hold it now.
+              The server also rejects content that differs from the hash. }
+            if (fingerprint_before <> '') and ((not nc_handle_fingerprint(
+                file_stream.Handle, fingerprint_after, fingerprint_size,
+                fingerprint_modified)) or
+                (fingerprint_after <> fingerprint_before) or
+                (not nc_path_has_fingerprint(job.file_path,
+                fingerprint_before))) then
+            begin
+                raise Tnc_error.create('local_changed',
+                    'The local file changed while it was uploading.', 0);
+            end;
+
+            if not nc_file_free_of_writers(job.file_path) then
+            begin
+                raise Tnc_error.create('local_changed',
+                    'The local file is still being written.', 0);
+            end;
+
+            response := http_client.post_json(f_server_url +
+                '/api/v1/uploads/commit?id=' + EncodeURLElement(upload_id),
+                '{}', 120000);
+
+            if not response.ok then
+            begin
+                raise Tnc_sync_http_error.create(response);
+            end;
+
+            response_content := response.body;
+            SetCodePage(response_content, CP_UTF8, false);
+            data := GetJSON(UTF8String(response_content));
+
+            if not (data is TJSONObject) then
+            begin
+                raise Exception.Create(
+                    'Server returned an invalid upload commit response.');
+            end;
+
+            response_hash := LowerCase(TJSONObject(data).Get('sha256', ''));
+
+            if (response_hash <> content_hash) or
+                (TJSONObject(data).Get('size', Int64(-1)) <> job.size) then
+            begin
+                raise Exception.Create(
+                    'Server returned unexpected committed file metadata.');
+            end;
+
+            result_item.success := true;
+            result_item.transferred := true;
+            result_item.status_code := response.status_code;
+            result_item.final_hash := content_hash;
+            result_item.final_size := job.size;
+            result_item.final_modified := job.modified;
+        except
+            on sync_err : Tnc_error do
+            begin
+                { The session holds a snapshot that will never be committed;
+                  release it instead of leaving it to expire on the server. }
+                if (sync_err.code = 'local_changed') and (upload_id <> '') and
+                    Assigned(http_client) then
+                begin
+                    try
+                        http_client.post_json(f_server_url +
+                            '/api/v1/uploads/cancel?id=' +
+                            EncodeURLElement(upload_id), '{}', 10000);
+                    except
+                    end;
+                end;
+
+                raise;
+            end;
         end;
-
-        response := http_client.post_json(f_server_url +
-            '/api/v1/uploads/commit?id=' + EncodeURLElement(upload_id),
-            '{}', 120000);
-
-        if not response.ok then
-        begin
-            raise Tnc_sync_http_error.create(response);
-        end;
-
-        response_content := response.body;
-        SetCodePage(response_content, CP_UTF8, false);
-        data := GetJSON(UTF8String(response_content));
-
-        if not (data is TJSONObject) then
-        begin
-            raise Exception.Create(
-                'Server returned an invalid upload commit response.');
-        end;
-
-        response_hash := LowerCase(TJSONObject(data).Get('sha256', ''));
-
-        if (response_hash <> content_hash) or
-            (TJSONObject(data).Get('size', Int64(-1)) <> job.size) then
-        begin
-            raise Exception.Create(
-                'Server returned unexpected committed file metadata.');
-        end;
-
-        result_item.success := true;
-        result_item.transferred := true;
-        result_item.status_code := response.status_code;
-        result_item.final_hash := content_hash;
-        result_item.final_size := job.size;
-        result_item.final_modified := job.modified;
     finally
         data.Free;
         chunk_stream.Free;
@@ -1064,14 +1376,23 @@ begin
     end;
 end;
 
+function Tnc_sync_engine.transfer_cancelled : Boolean;
+begin
+    result := Terminated;
+end;
+
 procedure Tnc_sync_engine.execute_download_job(job_object : TObject;
     result_object : TObject);
 var
+    checkpoint : Tnc_sha256_context;
+    checkpoint_size : Int64;
+    chunk_length : Int64;
     current_modified : Int64;
     current_size : Int64;
     delete_partial : Boolean;
     downloaded_hash : string;
     file_stream : TFileStream;
+    sink : Tnc_download_sink;
     http_client : Tnc_http_client;
     job : Tnc_transfer_job;
     parent_path : string;
@@ -1090,6 +1411,7 @@ begin
         job.content_hash + '.part');
     file_stream := nil;
     http_client := nil;
+    sink := nil;
     delete_partial := false;
     try
         nc_assert_path_has_no_links(temp_directory);
@@ -1113,6 +1435,21 @@ begin
             file_stream := TFileStream.Create(temp_path, fmCreate);
         end;
 
+        sink := Tnc_download_sink.create(file_stream, @transfer_cancelled);
+
+        { A resumed part file is hashed once; new bytes are hashed as they
+          arrive, so the finished file is never read back. }
+        if file_stream.Size > 0 then
+        begin
+            file_stream.Position := 0;
+
+            if nc_sha256_update_stream(sink.context, file_stream,
+                file_stream.Size, @transfer_cancelled) <> file_stream.Size then
+            begin
+                raise Exception.Create('Unable to read the partial download.');
+            end;
+        end;
+
         file_stream.Position := file_stream.Size;
         http_client := Tnc_http_client.create;
         http_client.session_token := f_session_token;
@@ -1122,23 +1459,51 @@ begin
         http_client.proxy_url := f_proxy_url;
         url := f_server_url + '/api/v1/files/content?path=' +
             EncodeURLElement(job.relative_path);
+        response.ok := true;
+        response.status_code := 200;
 
-        if file_stream.Size < job.size then
+        while file_stream.Size < job.size do
         begin
-            response := http_client.get_stream_range(url, file_stream,
-                file_stream.Size, job.size - file_stream.Size,
-                job.content_hash, 120000);
-        end
-        else
-        begin
-            response.ok := true;
-            response.status_code := 200;
-        end;
+            if Terminated then
+            begin
+                raise EAbort.Create('The download was cancelled.');
+            end;
 
-        if not response.ok then
-        begin
-            delete_partial := file_stream.Size = 0;
-            raise Tnc_sync_http_error.create(response);
+            chunk_length := job.size - file_stream.Size;
+
+            if chunk_length > nc_download_chunk_bytes then
+            begin
+                chunk_length := nc_download_chunk_bytes;
+            end;
+
+            checkpoint := sink.context;
+            checkpoint_size := file_stream.Size;
+            response := http_client.get_stream_range(url, sink,
+                checkpoint_size, chunk_length, job.content_hash, 120000);
+
+            { A rejected range is truncated back; the hash follows. }
+            if file_stream.Size = checkpoint_size then
+            begin
+                sink.context := checkpoint;
+            end;
+
+            if Terminated then
+            begin
+                raise EAbort.Create('The download was cancelled.');
+            end;
+
+            if not response.ok then
+            begin
+                delete_partial := file_stream.Size = 0;
+                raise Tnc_sync_http_error.create(response);
+            end;
+
+            if file_stream.Size <> checkpoint_size + chunk_length then
+            begin
+                delete_partial := true;
+                raise Exception.Create(
+                    'Downloaded range size does not match the request.');
+            end;
         end;
 
         if file_stream.Size <> job.size then
@@ -1153,8 +1518,9 @@ begin
             raise Exception.Create('Unable to flush downloaded content.');
         end;
 
+        downloaded_hash := nc_sha256_final_hex(sink.context);
+        FreeAndNil(sink);
         FreeAndNil(file_stream);
-        downloaded_hash := nc_sha256_file(temp_path);
 
         if downloaded_hash <> job.content_hash then
         begin
@@ -1204,6 +1570,7 @@ begin
         result_item.final_modified := current_modified;
     finally
         http_client.Free;
+        sink.Free;
         file_stream.Free;
 
         if delete_partial and (temp_path <> '') and
@@ -1283,8 +1650,26 @@ begin
                 f_active_transfers.Delete(active_index);
             end;
 
-            signature := file_signature(result_item.job.size,
-                result_item.job.modified);
+            { The signature a later check of this path compares with:
+                process_file for uploads, process_remote_file for
+                downloads. }
+            if result_item.job.kind = nc_transfer_download then
+            begin
+                if result_item.job.local_existed then
+                begin
+                    signature := file_signature(result_item.job.local_size,
+                        result_item.job.local_modified);
+                end
+                else
+                begin
+                    signature := 'remote:' + result_item.job.content_hash;
+                end;
+            end
+            else
+            begin
+                signature := file_signature(result_item.job.size,
+                    result_item.job.modified);
+            end;
 
             if result_item.success then
             begin
@@ -1323,11 +1708,10 @@ begin
                         (current_size <> result_item.job.size) or
                         (current_modified <> result_item.job.modified) then
                     begin
+                        { The uploaded snapshot is recorded; the newer
+                          content follows once the file is stable. }
                         set_shell_status(result_item.job.file_path,
                             nc_shell_status_uploading);
-                        add_event(nc_sync_error,
-                            result_item.job.relative_path,
-                            'The file changed after its uploaded snapshot and will be retried.');
 
                         if f_local_dirty.IndexOf(
                             result_item.job.relative_path) < 0 then
@@ -1360,6 +1744,20 @@ begin
                     f_local_dirty.Delete(local_dirty_index);
                 end;
             end
+            else if result_item.local_changed then
+            begin
+                set_shell_status(result_item.job.file_path,
+                    nc_shell_status_uploading);
+
+                if f_local_dirty.IndexOf(result_item.job.relative_path) < 0 then
+                begin
+                    f_local_dirty.Add(result_item.job.relative_path);
+                end;
+            end
+            else if result_item.remote_changed then
+            begin
+                f_deferred_remote_changes.Add(result_item.job.relative_path);
+            end
             else
             begin
                 set_shell_status(result_item.job.file_path,
@@ -1383,6 +1781,22 @@ begin
                         result_item.connection_failure);
                     register_failure(result_item.job.relative_path,
                         signature, nc_sync_retry_delay_ms);
+
+                    { Retry once the delay has passed instead of at the next
+                      full scan. }
+                    if result_item.job.kind = nc_transfer_upload then
+                    begin
+                        if f_local_dirty.IndexOf(
+                            result_item.job.relative_path) < 0 then
+                        begin
+                            f_local_dirty.Add(result_item.job.relative_path);
+                        end;
+                    end
+                    else
+                    begin
+                        f_deferred_remote_changes.Add(
+                            result_item.job.relative_path);
+                    end;
                 end;
             end;
         finally
@@ -1595,6 +2009,7 @@ begin
 
             if (status <> nc_path_ok) then
             begin
+                report_skipped_path(raw_relative_path, message);
                 continue;
             end;
 
@@ -1653,7 +2068,11 @@ end;
 function Tnc_sync_engine.fetch_remote_directories(
     http_client : Tnc_http_client) : TStringList;
 var
+    after_path : string;
     data : TJSONData;
+    first_page : Boolean;
+    more_pages : Boolean;
+    use_after : Boolean;
     directory_array : TJSONArray;
     directory_data : TJSONObject;
     index : Integer;
@@ -1673,11 +2092,22 @@ begin
     nc_initialize_path_list(result);
     offset := 0;
     total_count := -1;
+    after_path := '';
+    use_after := true;
+    first_page := true;
 
     try
         repeat
-            url := f_server_url + '/api/v1/directories/list?offset=' +
-                IntToStr(offset) + '&limit=1000';
+            if use_after then
+            begin
+                url := f_server_url + '/api/v1/directories/list?after=' +
+                    EncodeURLElement(after_path) + '&limit=1000';
+            end
+            else
+            begin
+                url := f_server_url + '/api/v1/directories/list?offset=' +
+                    IntToStr(offset) + '&limit=1000';
+            end;
             response := http_client.get_text(url, 30000);
 
             if not response.ok then
@@ -1707,25 +2137,9 @@ begin
                         'Remote directory count is out of range.');
                 end;
 
-                if total_count < 0 then
-                begin
-                    total_count := page_total;
-                end
-                else if page_total <> total_count then
-                begin
-                    raise Exception.Create(
-                        'Remote directory list changed while it was being read.');
-                end;
-
                 directory_array := TJSONArray(
                     TJSONObject(data).Find('directories'));
                 page_count := directory_array.Count;
-
-                if (page_count = 0) and (offset < total_count) then
-                begin
-                    raise Exception.Create(
-                        'Remote directory list ended before the reported total.');
-                end;
 
                 for index := 0 to page_count - 1 do
                 begin
@@ -1753,11 +2167,20 @@ begin
                     end;
                 end;
 
-                Inc(offset, page_count);
+                if result.Count > nc_sync_max_directory_count then
+                begin
+                    raise Exception.Create(
+                        'Remote directory count is out of range.');
+                end;
+
+                more_pages := nc_listing_next_page(TJSONObject(data),
+                    page_count, first_page, 'directory', use_after,
+                    after_path, offset, total_count, page_total);
+                first_page := false;
             finally
                 data.Free;
             end;
-        until offset >= total_count;
+        until not more_pages;
     except
         result.Free;
         raise;
@@ -1787,15 +2210,24 @@ begin
     failure_item := Tnc_sync_failure_item(
         f_failures.Objects[failure_index]);
 
-    if (failure_item.signature = signature) and
-        (GetTickCount64 < failure_item.retry_at) then
+    { An expired entry for the same version is kept: it counts attempts. }
+    if failure_item.signature = signature then
     begin
-        result := true;
+        result := GetTickCount64 < failure_item.retry_at;
     end
     else
     begin
         remove_list_item(f_failures, failure_index);
     end;
+end;
+
+function Tnc_sync_engine.failure_pending(relative_path : string) : Boolean;
+var
+    failure_index : Integer;
+begin
+    failure_index := f_failures.IndexOf(relative_path);
+    result := (failure_index >= 0) and (GetTickCount64 <
+        Tnc_sync_failure_item(f_failures.Objects[failure_index]).retry_at);
 end;
 
 function Tnc_sync_engine.get_current_file_info(file_path : string;
@@ -1857,7 +2289,11 @@ end;
 function Tnc_sync_engine.fetch_remote_files(http_client : Tnc_http_client;
     read_roots : TStrings; out sync_scope_known : Boolean) : TStringList;
 var
+    after_path : string;
     data : TJSONData;
+    first_page : Boolean;
+    more_pages : Boolean;
+    use_after : Boolean;
     file_array : TJSONArray;
     file_data : TJSONObject;
     index : Integer;
@@ -1888,12 +2324,25 @@ begin
     offset := 0;
     scope_version := -1;
     total_count := -1;
+    after_path := '';
+    use_after := true;
+    first_page := true;
 
     try
         try
             repeat
-                url := f_server_url + '/api/v1/files/list?offset=' +
-                    IntToStr(offset) + '&limit=1000&include_hash=1';
+                if use_after then
+                begin
+                    url := f_server_url + '/api/v1/files/list?after=' +
+                        EncodeURLElement(after_path) +
+                        '&limit=1000&include_hash=1';
+                end
+                else
+                begin
+                    url := f_server_url + '/api/v1/files/list?offset=' +
+                        IntToStr(offset) + '&limit=1000&include_hash=1';
+                end;
+
                 response := http_client.get_text(url, 30000);
 
                 if not response.ok then
@@ -1991,24 +2440,8 @@ begin
                             'Remote file count is out of range.');
                     end;
 
-                    if total_count < 0 then
-                    begin
-                        total_count := page_total;
-                    end
-                    else if page_total <> total_count then
-                    begin
-                        raise Exception.Create(
-                            'Remote file list changed while it was being read.');
-                    end;
-
                     file_array := TJSONArray(TJSONObject(data).Find('files'));
                     page_count := file_array.Count;
-
-                    if (page_count = 0) and (offset < total_count) then
-                    begin
-                        raise Exception.Create(
-                            'Remote file list ended before the reported total.');
-                    end;
 
                     for index := 0 to page_count - 1 do
                     begin
@@ -2060,11 +2493,20 @@ begin
                         end;
                     end;
 
-                    Inc(offset, page_count);
+                    if result.Count > nc_sync_max_file_count then
+                    begin
+                        raise Exception.Create(
+                            'Remote file count is out of range.');
+                    end;
+
+                    more_pages := nc_listing_next_page(TJSONObject(data),
+                        page_count, first_page, 'file', use_after,
+                        after_path, offset, total_count, page_total);
+                    first_page := false;
                 finally
                     data.Free;
                 end;
-            until offset >= total_count;
+            until not more_pages;
         except
             clear_object_list(result);
             result.Free;
@@ -2084,6 +2526,7 @@ begin
         f_legacy_state_file, f_state, f_directory_state,
         f_remote_cursor);
     f_state_dirty := false;
+    rebuild_case_paths(nil, nil, nil);
 
     if FileExists(f_state_file) then
     begin
@@ -2207,6 +2650,8 @@ begin
             state_item.Free;
             raise;
         end;
+
+        remember_case_path(relative_path);
     end;
 
     state_item.size := size;
@@ -2219,22 +2664,47 @@ procedure Tnc_sync_engine.register_failure(relative_path : string;
 var
     failure_item : Tnc_sync_failure_item;
     index : Integer;
+    shift : Integer;
 begin
     index := f_failures.IndexOf(relative_path);
 
     if (index >= 0) then
     begin
         failure_item := Tnc_sync_failure_item(f_failures.Objects[index]);
+
+        if failure_item.signature = signature then
+        begin
+            Inc(failure_item.attempts);
+        end
+        else
+        begin
+            failure_item.attempts := 1;
+        end;
     end
     else
     begin
         failure_item := Tnc_sync_failure_item.Create;
+        failure_item.attempts := 1;
         try
             f_failures.AddObject(relative_path, failure_item);
         except
             failure_item.Free;
             raise;
         end;
+    end;
+
+    shift := failure_item.attempts - 1;
+
+    if shift > 5 then
+    begin
+        shift := 5;
+    end;
+
+    retry_delay_ms := retry_delay_ms shl shift;
+
+    if retry_delay_ms > nc_sync_full_reconcile_interval_ms then
+    begin
+        retry_delay_ms := nc_sync_full_reconcile_interval_ms;
     end;
 
     failure_item.signature := signature;
@@ -2517,7 +2987,8 @@ begin
         end;
 
         nc_assert_path_has_no_links(local_item.file_path);
-        local_hash := nc_sha256_file(local_item.file_path);
+        local_hash := cached_local_hash(remote_item.relative_path,
+            local_item.file_path, local_item.size, local_item.modified);
 
         if not Assigned(state_item) then
         begin
@@ -2737,6 +3208,7 @@ begin
                 end;
 
                 remove_list_item(f_state, state_index);
+                forget_case_path(relative_path);
                 pending_index := f_pending.IndexOf(relative_path);
 
                 if pending_index >= 0 then
@@ -2757,7 +3229,8 @@ begin
 
             signature := file_signature(current_size, current_modified);
             nc_assert_path_has_no_links(target_path);
-            content_hash := nc_sha256_file(target_path);
+            content_hash := nc_sha256_file(target_path,
+                @transfer_cancelled);
 
             if (not get_current_file_info(target_path, verified_size,
                 verified_modified)) or (verified_size <> current_size) or
@@ -2797,6 +3270,7 @@ begin
             end;
 
             remove_list_item(f_state, state_index);
+            forget_case_path(relative_path);
             pending_index := f_pending.IndexOf(relative_path);
 
             if pending_index >= 0 then
@@ -2861,21 +3335,33 @@ begin
     begin
         failure_item := Tnc_sync_failure_item(f_failures.Objects[failure_index]);
 
-        if (failure_item.signature = signature) and
-            (GetTickCount64 < failure_item.retry_at) then
+        if failure_item.signature = signature then
         begin
-            exit;
+            if GetTickCount64 < failure_item.retry_at then
+            begin
+                exit;
+            end;
+        end
+        else
+        begin
+            remove_list_item(f_failures, failure_index);
         end;
-
-        remove_list_item(f_failures, failure_index);
     end;
 
     pending_index := f_pending.IndexOf(item.relative_path);
+
+    { Pending files are rechecked on every loop pass, including files a full
+      scan found, so they do not wait for the next scan. }
+    if f_local_dirty.IndexOf(item.relative_path) < 0 then
+    begin
+        f_local_dirty.Add(item.relative_path);
+    end;
 
     if (pending_index < 0) then
     begin
         pending_item := Tnc_sync_pending_item.Create;
         pending_item.signature := signature;
+        pending_item.changed_at := GetTickCount64;
         try
             f_pending.AddObject(item.relative_path, pending_item);
         except
@@ -2891,6 +3377,20 @@ begin
     if (pending_item.signature <> signature) then
     begin
         pending_item.signature := signature;
+        pending_item.changed_at := GetTickCount64;
+        exit;
+    end;
+
+    if GetTickCount64 - pending_item.changed_at < nc_sync_stable_file_ms then
+    begin
+        exit;
+    end;
+
+    { A program that still holds the file open for writing may not have
+      updated its size or time yet; check again after another interval. }
+    if not nc_file_free_of_writers(item.file_path) then
+    begin
+        pending_item.changed_at := GetTickCount64;
         exit;
     end;
 
@@ -2942,6 +3442,17 @@ begin
 
         status := nc_check_relative_path(change.relative_path,
             normalized_path, message);
+
+        if status = nc_path_ok then
+        begin
+            normalized_path := canonical_path(normalized_path);
+        end
+        else if nc_path_exists(nc_join_path(f_folder_path, StringReplace(
+            change.relative_path, '/', DirectorySeparator,
+            [rfReplaceAll]))) then
+        begin
+            report_skipped_path(change.relative_path, message);
+        end;
 
         if (status = nc_path_ok) and
             (f_local_dirty.IndexOf(normalized_path) < 0) then
@@ -3174,7 +3685,8 @@ begin
                 exit;
             end;
 
-            current_hash := nc_sha256_file(target_path);
+            current_hash := nc_sha256_file(target_path,
+                @transfer_cancelled);
 
             if current_hash <> state_item.content_hash then
             begin
@@ -3203,6 +3715,7 @@ begin
         end;
 
         remove_list_item(f_state, state_index);
+        forget_case_path(relative_path);
         save_state;
         set_shell_status(target_path, nc_shell_status_none);
         add_event(nc_sync_deleted, relative_path, '', 200);
@@ -3282,6 +3795,123 @@ begin
     end;
 end;
 
+{ Applies one remote file change. A failure that belongs to this path is
+  reported and registered for a delayed retry, and false is returned so the
+  caller keeps the change; one unreadable or unwritable path must not stop
+  the change poll for everything else. }
+function Tnc_sync_engine.apply_remote_change_file(relative_path : string;
+    action : string; http_client : Tnc_http_client) : Boolean;
+var
+    failure_index : Integer;
+    signature : string;
+    status_code : Integer;
+begin
+    result := false;
+
+    try
+        process_remote_change_file(relative_path, action, http_client);
+        result := true;
+    except
+        on err : Exception do
+        begin
+            if nc_sync_error_stops_engine(err) then
+            begin
+                raise;
+            end;
+
+            status_code := 0;
+
+            if err is Tnc_error then
+            begin
+                status_code := Tnc_error(err).http_status;
+            end;
+
+            { Keep the signature of an earlier failure so the delay keeps
+              growing. }
+            failure_index := f_failures.IndexOf(relative_path);
+
+            if failure_index >= 0 then
+            begin
+                signature := Tnc_sync_failure_item(
+                    f_failures.Objects[failure_index]).signature;
+            end
+            else
+            begin
+                signature := 'remote-change';
+            end;
+
+            add_event(nc_sync_error, relative_path, err.Message, status_code);
+            register_failure(relative_path, signature,
+                nc_sync_retry_delay_ms);
+        end;
+    end;
+end;
+
+procedure Tnc_sync_engine.process_deferred_remote_changes(
+    http_client : Tnc_http_client);
+var
+    index : Integer;
+    relative_path : string;
+begin
+    for index := f_deferred_remote_changes.Count - 1 downto 0 do
+    begin
+        relative_path := f_deferred_remote_changes[index];
+
+        { A failed path keeps its deferred change until the retry delay
+          has passed; processing it now would skip and drop it. }
+        if (f_active_transfers.IndexOf(relative_path) >= 0) or
+            failure_pending(relative_path) then
+        begin
+            continue;
+        end;
+
+        { The server metadata decides between update and deletion. }
+        if apply_remote_change_file(relative_path, 'upsert',
+            http_client) then
+        begin
+            f_deferred_remote_changes.Delete(index);
+        end;
+    end;
+end;
+
+{ Runs a full reconciliation. A failed scan is retried after 2, 4, 8 ...
+  seconds, at most five minutes apart, instead of on every loop pass. }
+procedure Tnc_sync_engine.run_scheduled_scan(http_client : Tnc_http_client);
+var
+    delay_ms : QWord;
+begin
+    { Without a cursor the next change poll takes one and requests the
+      scan, so nothing changed during the scan can be missed. }
+    if (f_remote_cursor = '') or (GetTickCount64 < f_scan_retry_at) then
+    begin
+        InterlockedExchange(f_scan_requested, 1);
+        exit;
+    end;
+
+    try
+        run_scan(http_client);
+        f_last_full_scan := GetTickCount64;
+        f_scan_failures := 0;
+        f_scan_retry_at := 0;
+    except
+        if f_scan_failures < 8 then
+        begin
+            Inc(f_scan_failures);
+        end;
+
+        delay_ms := QWord(1000) shl f_scan_failures;
+
+        if delay_ms > 300000 then
+        begin
+            delay_ms := 300000;
+        end;
+
+        f_scan_retry_at := GetTickCount64 + delay_ms;
+        InterlockedExchange(f_scan_requested, 1);
+        raise;
+    end;
+end;
+
 procedure Tnc_sync_engine.poll_remote_changes(
     http_client : Tnc_http_client);
 var
@@ -3302,6 +3932,8 @@ var
     response_content : RawByteString;
     status : Tnc_path_status;
 begin
+    process_deferred_remote_changes(http_client);
+
     repeat
         previous_cursor := f_remote_cursor;
         response := http_client.get_text(f_server_url +
@@ -3336,16 +3968,13 @@ begin
 
             if reset_required then
             begin
+                { The new cursor is taken before the reconciliation scan, so
+                  nothing that changes during the scan is missed. Changes
+                  since the last snapshot are not in the log, so a snapshot
+                  always follows, rate-limited by the main loop. An
+                  unhealthy journal answers every poll this way. }
                 f_remote_cursor := cursor;
-
-                if (f_last_full_scan = 0) or
-                    (GetTickCount64 - f_last_full_scan >=
-                    nc_sync_full_reconcile_interval_ms) then
-                begin
-                    run_scan(http_client);
-                    f_last_full_scan := GetTickCount64;
-                end;
-
+                f_reset_scan_pending := true;
                 save_state;
 
                 exit;
@@ -3376,28 +4005,43 @@ begin
 
                 if entry_type = 'file' then
                 begin
+                    { Only this path waits for its transfer; later events
+                      keep flowing. A restart rescans everything, so a
+                      deferred path is never lost. }
                     if f_active_transfers.IndexOf(normalized_path) >= 0 then
                     begin
-                        if (Length(cursor) < 34) or
-                            (cursor[33] <> ':') then
-                        begin
-                            raise Exception.Create(
-                                'Server returned an invalid change cursor.');
-                        end;
-
-                        f_remote_cursor := Copy(cursor, 1, 33) +
-                            IntToStr(event_sequence - 1);
-                        save_state;
-                        exit;
+                        f_deferred_remote_changes.Add(normalized_path);
+                        continue;
                     end;
 
-                    process_remote_change_file(normalized_path, action,
-                        http_client);
+                    { A path that fails is retried from the deferred list;
+                      the cursor still moves past its event. }
+                    if not apply_remote_change_file(normalized_path, action,
+                        http_client) then
+                    begin
+                        f_deferred_remote_changes.Add(normalized_path);
+                    end;
                 end
                 else if entry_type = 'directory' then
                 begin
-                    process_remote_change_directory(normalized_path,
-                        action);
+                    try
+                        process_remote_change_directory(normalized_path,
+                            action);
+                    except
+                        on err : Exception do
+                        begin
+                            if nc_sync_error_stops_engine(err) then
+                            begin
+                                raise;
+                            end;
+
+                            { The next full scan, which backs off when it
+                              fails, reconciles the folder. }
+                            add_event(nc_sync_error, normalized_path,
+                                err.Message);
+                            InterlockedExchange(f_scan_requested, 1);
+                        end;
+                    end;
                 end
                 else
                 begin
@@ -3426,6 +4070,7 @@ var
     read_roots : TStringList;
     remote_directories : TStringList;
     remote_files : TStringList;
+    skipped_remote : TStringList;
     state_changed : Boolean;
     sync_scope_known : Boolean;
 begin
@@ -3435,6 +4080,8 @@ begin
     nc_initialize_path_list(files);
     read_roots := TStringList.Create;
     nc_initialize_path_list(read_roots);
+    skipped_remote := TStringList.Create;
+    nc_initialize_path_list(skipped_remote);
     remote_directories := nil;
     remote_files := nil;
     state_changed := false;
@@ -3444,6 +4091,8 @@ begin
         remote_directories := fetch_remote_directories(http_client);
         remote_files := fetch_remote_files(http_client, read_roots,
             sync_scope_known);
+        rebuild_case_paths(remote_files, remote_directories, skipped_remote);
+        canonicalize_local_lists(files, directories);
         process_remote_deletions(remote_files, read_roots,
             sync_scope_known, http_client, state_changed);
 
@@ -3465,12 +4114,18 @@ begin
                 exit;
             end;
 
+            if skipped_remote.IndexOf(remote_files[index]) >= 0 then
+            begin
+                continue;
+            end;
+
             process_remote_file(remote_files.Objects[index], files);
         end;
 
         clear_object_list(files);
         directories.Clear;
         collect_files(f_folder_path, '', files, directories);
+        canonicalize_local_lists(files, directories);
         publish_shell_status(files);
 
         for index := 0 to directories.Count - 1 do
@@ -3538,8 +4193,378 @@ begin
         files.Free;
         directories.Free;
         read_roots.Free;
+        skipped_remote.Free;
     end;
 end;
+
+{ Records the path and each of its parent folders. Folding works per code
+  point, so the key of a path is the folded segments joined with '/'. }
+function Tnc_sync_engine.cached_local_hash(relative_path : string;
+    file_path : string; size : Int64; modified : Int64) : string;
+var
+    cache_index : Integer;
+    current_modified : Int64;
+    current_size : Int64;
+    item : Tnc_local_hash_item;
+begin
+    cache_index := f_local_hash_cache.IndexOf(relative_path);
+
+    if cache_index >= 0 then
+    begin
+        item := Tnc_local_hash_item(f_local_hash_cache.Objects[cache_index]);
+
+        if (item.size = size) and (item.modified = modified) then
+        begin
+            result := item.content_hash;
+            exit;
+        end;
+    end;
+
+    result := nc_sha256_file(file_path, @transfer_cancelled);
+
+    { Keep the hash only if the file is still the version that was listed. }
+    if (not get_current_file_info(file_path, current_size,
+        current_modified)) or (current_size <> size) or
+        (current_modified <> modified) then
+    begin
+        exit;
+    end;
+
+    if cache_index < 0 then
+    begin
+        if f_local_hash_cache.Count >= 50000 then
+        begin
+            clear_object_list(f_local_hash_cache);
+        end;
+
+        item := Tnc_local_hash_item.Create;
+        try
+            f_local_hash_cache.AddObject(relative_path, item);
+        except
+            item.Free;
+            raise;
+        end;
+    end;
+
+    item.size := size;
+    item.modified := modified;
+    item.content_hash := result;
+end;
+
+procedure Tnc_sync_engine.report_skipped_path(raw_path : string;
+    message : string);
+begin
+    if (raw_path = '') or
+        (f_reported_skipped_paths.IndexOf(raw_path) >= 0) then
+    begin
+        exit;
+    end;
+
+    { Bounded so a folder full of unsupported names cannot grow memory. }
+    if f_reported_skipped_paths.Count < 10000 then
+    begin
+        f_reported_skipped_paths.Add(raw_path);
+    end;
+
+    add_event(nc_sync_skipped, raw_path,
+        'This item is not synchronized: ' + message, 422);
+end;
+
+procedure Tnc_sync_engine.remember_case_path(relative_path : string);
+var
+    index : Integer;
+    key : string;
+    segment_start : Integer;
+begin
+    key := '';
+    segment_start := 1;
+
+    for index := 1 to Length(relative_path) + 1 do
+    begin
+        if (index > Length(relative_path)) or (relative_path[index] = '/') then
+        begin
+            if key <> '' then
+            begin
+                key := key + '/';
+            end;
+
+            key := key + nc_path_case_key(Copy(relative_path, segment_start,
+                index - segment_start));
+            f_case_paths.Add(key + #1 + Copy(relative_path, 1, index - 1));
+            segment_start := index + 1;
+        end;
+    end;
+end;
+
+{ Removes the entry of a path that is no longer synchronized, so a new
+  local file is not given the spelling of a deleted one. Entries of its
+  parent folders stay; other items may still use them. }
+procedure Tnc_sync_engine.forget_case_path(relative_path : string);
+var
+    entry_index : Integer;
+    index : Integer;
+    key : string;
+    segment_start : Integer;
+begin
+    key := '';
+    segment_start := 1;
+
+    for index := 1 to Length(relative_path) + 1 do
+    begin
+        if (index > Length(relative_path)) or (relative_path[index] = '/') then
+        begin
+            if key <> '' then
+            begin
+                key := key + '/';
+            end;
+
+            key := key + nc_path_case_key(Copy(relative_path, segment_start,
+                index - segment_start));
+            segment_start := index + 1;
+        end;
+    end;
+
+    entry_index := f_case_paths.IndexOf(key + #1 + relative_path);
+
+    if entry_index >= 0 then
+    begin
+        f_case_paths.Delete(entry_index);
+    end;
+end;
+
+{ Rebuilds the case map from the synchronized state and, during a scan, the
+  remote lists. On Windows a remote file whose path differs from another
+  remote file only in letter case cannot be stored next to it; it is added to
+  skipped_remote and reported instead of looping on conflicts. }
+procedure Tnc_sync_engine.rebuild_case_paths(remote_files : TStringList;
+    remote_directories : TStringList; skipped_remote : TStringList);
+var
+    first_paths : TStringList;
+    first_index : Integer;
+    index : Integer;
+    key : string;
+begin
+    f_case_paths.Clear;
+
+    if Assigned(remote_files) then
+    begin
+        first_paths := TStringList.Create;
+        try
+            nc_initialize_path_list(first_paths);
+            first_paths.Duplicates := dupIgnore;
+
+            for index := 0 to remote_files.Count - 1 do
+            begin
+                key := nc_path_case_key(remote_files[index]) + #1;
+                first_paths.Find(key, first_index);
+
+                if (first_index < first_paths.Count) and
+                    (Copy(first_paths[first_index], 1, Length(key)) = key) then
+                begin
+                    {$IFDEF WINDOWS}
+                    if Assigned(skipped_remote) then
+                    begin
+                        skipped_remote.Add(remote_files[index]);
+                        add_event(nc_sync_conflict, remote_files[index],
+                            'The server has both "' + Copy(
+                            first_paths[first_index], Length(key) + 1,
+                            MaxInt) + '" and "' + remote_files[index] +
+                            '", which differ only in letter case. Windows can keep only one of them; rename one on the server.',
+                            409);
+                        continue;
+                    end;
+                    {$ENDIF}
+                end
+                else
+                begin
+                    first_paths.Add(key + remote_files[index]);
+                end;
+
+                remember_case_path(remote_files[index]);
+            end;
+        finally
+            first_paths.Free;
+        end;
+    end;
+
+    if Assigned(remote_directories) then
+    begin
+        for index := 0 to remote_directories.Count - 1 do
+        begin
+            remember_case_path(remote_directories[index]);
+        end;
+    end;
+
+    for index := 0 to f_state.Count - 1 do
+    begin
+        if (not Assigned(skipped_remote)) or
+            (skipped_remote.IndexOf(f_state[index]) < 0) then
+        begin
+            remember_case_path(f_state[index]);
+        end;
+    end;
+
+    for index := 0 to f_directory_state.Count - 1 do
+    begin
+        remember_case_path(f_directory_state[index]);
+    end;
+end;
+
+{ Returns the known spelling of a local path. Only Windows folds case; a
+  path whose own entry is unknown keeps its name but takes the known
+  spelling of its parent folders, so new files land in the existing remote
+  folder instead of creating a second folder that differs only in case. }
+function Tnc_sync_engine.canonical_path(relative_path : string) : string;
+{$IFDEF WINDOWS}
+var
+    entry : string;
+    first_match : string;
+    index : Integer;
+    key : string;
+    separator_index : Integer;
+begin
+    result := relative_path;
+
+    if (relative_path = '') or (f_state.IndexOf(relative_path) >= 0) then
+    begin
+        exit;
+    end;
+
+    key := nc_path_case_key(relative_path) + #1;
+    f_case_paths.Find(key, index);
+    first_match := '';
+
+    while (index < f_case_paths.Count) do
+    begin
+        entry := f_case_paths[index];
+
+        if Copy(entry, 1, Length(key)) <> key then
+        begin
+            break;
+        end;
+
+        entry := Copy(entry, Length(key) + 1, MaxInt);
+
+        if entry = relative_path then
+        begin
+            exit;
+        end;
+
+        if first_match = '' then
+        begin
+            first_match := entry;
+        end;
+
+        Inc(index);
+    end;
+
+    if first_match <> '' then
+    begin
+        result := first_match;
+        exit;
+    end;
+
+    separator_index := LastDelimiter('/', relative_path);
+
+    if separator_index > 1 then
+    begin
+        result := canonical_path(Copy(relative_path, 1,
+            separator_index - 1)) + Copy(relative_path, separator_index,
+            MaxInt);
+    end;
+end;
+{$ELSE}
+begin
+    result := relative_path;
+end;
+{$ENDIF}
+
+procedure Tnc_sync_engine.canonicalize_local_lists(files : TStringList;
+    directories : TStringList);
+{$IFDEF WINDOWS}
+var
+    changed : Boolean;
+    file_item : Tnc_sync_file_item;
+    index : Integer;
+    items : TList;
+    path : string;
+    paths : TStringList;
+begin
+    changed := false;
+
+    for index := 0 to files.Count - 1 do
+    begin
+        file_item := Tnc_sync_file_item(files.Objects[index]);
+        path := canonical_path(file_item.relative_path);
+
+        if path <> file_item.relative_path then
+        begin
+            file_item.relative_path := path;
+            changed := true;
+        end;
+    end;
+
+    if changed then
+    begin
+        items := TList.Create;
+        try
+            for index := 0 to files.Count - 1 do
+            begin
+                items.Add(files.Objects[index]);
+            end;
+
+            files.Clear;
+
+            for index := 0 to items.Count - 1 do
+            begin
+                file_item := Tnc_sync_file_item(items[index]);
+
+                if files.IndexOf(file_item.relative_path) >= 0 then
+                begin
+                    { Only possible in a folder with per-directory case
+                      sensitivity; such an entry keeps no mapped name. }
+                    file_item.Free;
+                    continue;
+                end;
+
+                files.AddObject(file_item.relative_path, file_item);
+            end;
+        finally
+            items.Free;
+        end;
+    end;
+
+    paths := TStringList.Create;
+    try
+        changed := false;
+
+        for index := 0 to directories.Count - 1 do
+        begin
+            path := canonical_path(directories[index]);
+            changed := changed or (path <> directories[index]);
+            paths.Add(path);
+        end;
+
+        if changed then
+        begin
+            directories.Clear;
+
+            for index := 0 to paths.Count - 1 do
+            begin
+                if directories.IndexOf(paths[index]) < 0 then
+                begin
+                    directories.Add(paths[index]);
+                end;
+            end;
+        end;
+    finally
+        paths.Free;
+    end;
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
 
 procedure Tnc_sync_engine.sleep_interruptible(delay_ms : Integer);
 var
@@ -3607,17 +4632,17 @@ begin
             start_transfer_workers;
             add_event(nc_sync_started, '', '');
 
-            if f_remote_cursor = '' then
-            begin
-                poll_remote_changes(http_client);
-            end
-            else
-            begin
-                run_scan(http_client);
-            end;
-
-            f_last_full_scan := GetTickCount64;
+            { The first loop pass reconciles: with a saved cursor it scans at
+              once; without one the change poll takes a cursor first. A
+              failure there is reported and retried with backoff instead of
+              stopping the engine. }
+            f_last_full_scan := 0;
             f_last_remote_poll := 0;
+
+            if f_remote_cursor <> '' then
+            begin
+                InterlockedExchange(f_scan_requested, 1);
+            end;
 
             while not Terminated do
             begin
@@ -3628,6 +4653,14 @@ begin
                     now_tick := GetTickCount64;
                     full_scan_requested :=
                         InterlockedExchange(f_scan_requested, 0) <> 0;
+
+                    if f_reset_scan_pending and ((f_last_full_scan = 0) or
+                        (now_tick - f_last_full_scan >=
+                        nc_sync_reset_scan_interval_ms)) then
+                    begin
+                        f_reset_scan_pending := false;
+                        full_scan_requested := true;
+                    end;
 
                     {$IFNDEF WINDOWS}
                     if now_tick - f_last_full_scan >=
@@ -3641,14 +4674,15 @@ begin
                         (now_tick - f_last_full_scan >=
                         nc_sync_full_reconcile_interval_ms) then
                     begin
-                        run_scan(http_client);
-                        f_last_full_scan := GetTickCount64;
+                        run_scheduled_scan(http_client);
                     end;
 
                     if (f_last_remote_poll = 0) or
                         (now_tick - f_last_remote_poll >=
                         QWord(f_scan_interval_ms)) then
                     begin
+                        { A failed poll also waits for the next interval. }
+                        f_last_remote_poll := GetTickCount64;
                         poll_remote_changes(http_client);
                         f_last_remote_poll := GetTickCount64;
                     end;

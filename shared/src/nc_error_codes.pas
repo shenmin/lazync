@@ -14,6 +14,9 @@ const
     nc_error_internal = 'internal_error';
     nc_error_method_not_allowed = 'method_not_allowed';
     nc_error_payload_too_large = 'payload_too_large';
+    nc_error_header_too_large = 'header_too_large';
+    nc_error_request_timeout = 'request_timeout';
+    nc_error_service_unavailable = 'service_unavailable';
     nc_error_rate_limited = 'rate_limited';
     nc_error_hash_mismatch = 'hash_mismatch';
     nc_error_version_not_found = 'version_not_found';

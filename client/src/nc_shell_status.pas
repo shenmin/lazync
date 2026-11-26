@@ -59,9 +59,10 @@ type
         {$ifdef windows}
         f_last_open_attempt : LongWord;
         f_mapping : THandle;
+        f_open_lock : TRTLCriticalSection;
         f_view : Pointer;
         procedure close_mapping;
-        function open_mapping : Boolean;
+        function open_mapping(out view : Pointer) : Boolean;
         {$endif}
     public
         constructor create(mapping_name : UnicodeString = '');
@@ -577,6 +578,7 @@ begin
     end;
 
     {$ifdef windows}
+    InitCriticalSection(f_open_lock);
     f_last_open_attempt := GetTickCount - nc_shell_status_retry_ms;
     {$endif}
 end;
@@ -585,6 +587,7 @@ destructor Tnc_shell_status_reader.destroy;
 begin
     {$ifdef windows}
     close_mapping;
+    DoneCriticalSection(f_open_lock);
     {$endif}
     inherited Destroy;
 end;
@@ -606,44 +609,65 @@ begin
     end;
 end;
 
-function Tnc_shell_status_reader.open_mapping : Boolean;
+{ Explorer calls overlay handlers from several threads even though the class
+  is registered as apartment threaded. The view is published once and stays
+  mapped until the reader is destroyed, so readers only lock while opening. }
+function Tnc_shell_status_reader.open_mapping(out view : Pointer) : Boolean;
 var
+    mapping : THandle;
     now_tick : LongWord;
 begin
-    result := Assigned(f_view);
+    view := f_view;
+    ReadBarrier;
+    result := Assigned(view);
 
     if result then
     begin
         exit;
     end;
 
-    now_tick := GetTickCount;
+    EnterCriticalSection(f_open_lock);
+    try
+        view := f_view;
+        result := Assigned(view);
 
-    if LongWord(now_tick - f_last_open_attempt) < nc_shell_status_retry_ms then
-    begin
-        exit;
+        if result then
+        begin
+            exit;
+        end;
+
+        now_tick := GetTickCount;
+
+        if LongWord(now_tick - f_last_open_attempt) < nc_shell_status_retry_ms then
+        begin
+            exit;
+        end;
+
+        f_last_open_attempt := now_tick;
+        mapping := OpenFileMappingW(FILE_MAP_READ, false,
+            PWideChar(f_mapping_name));
+
+        if mapping = 0 then
+        begin
+            exit;
+        end;
+
+        view := MapViewOfFile(mapping, FILE_MAP_READ, 0, 0,
+            nc_shell_mapping_size);
+
+        if not Assigned(view) then
+        begin
+            CloseHandle(mapping);
+            exit;
+        end;
+
+        f_mapping := mapping;
+        WriteBarrier;
+        f_view := view;
+        result := true;
+    finally
+        LeaveCriticalSection(f_open_lock);
     end;
-
-    f_last_open_attempt := now_tick;
-    f_mapping := OpenFileMappingW(FILE_MAP_READ, false,
-        PWideChar(f_mapping_name));
-
-    if f_mapping = 0 then
-    begin
-        exit;
-    end;
-
-    f_view := MapViewOfFile(f_mapping, FILE_MAP_READ, 0, 0,
-        nc_shell_mapping_size);
-
-    if not Assigned(f_view) then
-    begin
-        CloseHandle(f_mapping);
-        f_mapping := 0;
-        exit;
-    end;
-
-    result := true;
 end;
 
 {$endif}
@@ -660,17 +684,18 @@ var
     sequence_after : LongInt;
     sequence_before : LongInt;
     status_value : LongInt;
+    view : Pointer;
 {$endif}
 begin
     result := false;
     status := nc_shell_status_none;
     {$ifdef windows}
-    if (file_path = '') or (not open_mapping) then
+    if (file_path = '') or (not open_mapping(view)) then
     begin
         exit;
     end;
 
-    header := Pnc_shell_map_header(f_view);
+    header := Pnc_shell_map_header(view);
 
     if (header^.magic_one <> nc_shell_status_magic_one) or
         (header^.magic_two <> nc_shell_status_magic_two) or
@@ -691,6 +716,7 @@ begin
     end;
 
     sequence_before := header^.sequence;
+    ReadBarrier;
 
     if Odd(sequence_before) then
     begin
@@ -699,12 +725,13 @@ begin
 
     nc_hash_shell_path(file_path, hash_one, hash_two);
 
-    if not nc_find_shell_entry(f_view, hash_one, hash_two, entry) then
+    if not nc_find_shell_entry(view, hash_one, hash_two, entry) then
     begin
         exit;
     end;
 
     status_value := entry^.status;
+    ReadBarrier;
     sequence_after := header^.sequence;
 
     if (sequence_before <> sequence_after) or Odd(sequence_after) or

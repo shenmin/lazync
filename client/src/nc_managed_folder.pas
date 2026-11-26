@@ -15,6 +15,7 @@ procedure nc_unbind_managed_folder(folder_path : string; instance_id : string;
     account_id : string; binding_id : string);
 procedure nc_require_managed_binding(folder_path : string;
     instance_id : string; account_id : string; binding_id : string);
+procedure nc_remove_managed_folder_icon(folder_path : string);
 
 implementation
 

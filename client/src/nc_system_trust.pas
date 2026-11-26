@@ -52,6 +52,74 @@ function nc_cert_enum_certificates(store : Pointer;
 function nc_cert_close_store(store : Pointer; flags : DWord) : LongBool;
     stdcall; external 'crypt32.dll' name 'CertCloseStore';
 
+type
+    Tnc_ctl_usage = record
+        usage_count : DWord;
+        usage_identifiers : PPAnsiChar;
+    end;
+
+    Pnc_ctl_usage = ^Tnc_ctl_usage;
+
+const
+    nc_crypt_e_not_found = DWord($80092004);
+    nc_server_auth_oid : AnsiString = '1.3.6.1.5.5.7.3.1';
+
+function nc_cert_get_enhanced_key_usage(
+    certificate_context : Pnc_certificate_context; flags : DWord;
+    usage : Pnc_ctl_usage; var usage_size : DWord) : LongBool;
+    stdcall; external 'crypt32.dll' name 'CertGetEnhancedKeyUsage';
+
+{ Windows can limit a trusted root to some purposes, through the
+  certificate's own extension or a property set by the root program or an
+  administrator. Only roots that Windows trusts for server authentication
+  are given to OpenSSL. }
+function nc_certificate_allows_server_auth(
+    certificate_context : Pnc_certificate_context) : Boolean;
+var
+    buffer : array of Byte;
+    index : DWord;
+    usage : Pnc_ctl_usage;
+    usage_size : DWord;
+begin
+    result := false;
+    usage_size := 0;
+
+    if (not nc_cert_get_enhanced_key_usage(certificate_context, 0, nil,
+        usage_size)) or (usage_size < SizeOf(Tnc_ctl_usage)) then
+    begin
+        exit;
+    end;
+
+    SetLength(buffer, usage_size);
+    usage := Pnc_ctl_usage(@buffer[0]);
+    SetLastError(0);
+
+    if not nc_cert_get_enhanced_key_usage(certificate_context, 0, usage,
+        usage_size) then
+    begin
+        exit;
+    end;
+
+    { No identifiers: valid for every purpose when Windows reports that no
+      restriction exists, otherwise valid for none. }
+    if usage^.usage_count = 0 then
+    begin
+        result := GetLastError = nc_crypt_e_not_found;
+        exit;
+    end;
+
+    for index := 0 to usage^.usage_count - 1 do
+    begin
+        if Assigned(usage^.usage_identifiers[index]) and
+            (StrComp(usage^.usage_identifiers[index],
+            PAnsiChar(nc_server_auth_oid)) = 0) then
+        begin
+            result := true;
+            exit;
+        end;
+    end;
+end;
+
 var
     nc_system_ca_lock : TRTLCriticalSection;
     nc_system_ca_ready : Boolean = false;
@@ -187,6 +255,11 @@ begin
             end;
 
             if certificates.Find(certificate_hash, existing_index) then
+            begin
+                continue;
+            end;
+
+            if not nc_certificate_allows_server_auth(certificate_context) then
             begin
                 continue;
             end;

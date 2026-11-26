@@ -6,7 +6,9 @@ interface
 
 uses
     Classes,
-    SyncObjs;
+    SyncObjs,
+    nc_hash,
+    nc_hash_index;
 
 type
     Tnc_library_change_kind = (
@@ -50,7 +52,7 @@ type
         f_default_version_count : Integer;
         f_directory_list_cache : TStringList;
         f_file_list_cache : TStringList;
-        f_hash_cache : TStringList;
+        f_hash_index : Tnc_hash_index;
         f_listing_cache_valid : Boolean;
         f_lock : TCriticalSection;
         f_instance_lock : TFileStream;
@@ -75,9 +77,10 @@ type
         function get_tmp_path : string;
         function get_locks_path : string;
         function legacy_file_id_unlocked(relative_path : string) : string;
-        function get_cached_file_hash_unlocked(relative_path : string;
-            file_path : string; size : Int64; modified_unix : Int64;
-            known_hash : string = '') : string;
+        function current_hash_unlocked(relative_path : string;
+            target_path : string) : string;
+        procedure seed_hash_unlocked(relative_path : string;
+            target_path : string; content_hash : string);
         function live_directory_path_unlocked(relative_path : string) : string;
         function live_file_path_unlocked(relative_path : string) : string;
         function make_tmp_path_unlocked : string;
@@ -92,18 +95,33 @@ type
         procedure remove_hash_cache_unlocked(relative_path : string);
         procedure set_default_version_count(value : Integer);
         function create_version_unlocked(relative_path : string;
-            purge_versions : Boolean = true) : string;
+            purge_versions : Boolean = true;
+            live_file_replaced : Boolean = false) : string;
         function list_versions_unlocked(relative_path : string) : TStringList;
         procedure purge_old_versions_unlocked(relative_path : string);
-        procedure validate_expected_current_unlocked(target_path : string; expected_hash : string);
+        function list_directory_page(use_after : Boolean;
+            after_path : string; offset : Integer; limit : Integer;
+            max_count : Integer; visible_roots : TStrings;
+            out total_count : Integer; out next_after : string;
+            out has_more : Boolean) : Tnc_directory_entries;
+        function list_file_page(use_after : Boolean; after_path : string;
+            offset : Integer; limit : Integer; max_count : Integer;
+            include_hash : Boolean; allowed_roots : TStrings;
+            out total_count : Integer; out next_after : string;
+            out has_more : Boolean) : Tnc_file_entries;
+        procedure validate_expected_current_unlocked(relative_path : string;
+            target_path : string; expected_hash : string);
         procedure validate_file_id_unlocked(value : string);
         procedure validate_version_id(version_id : string);
         procedure write_transaction_unlocked(transaction_path : string; content : RawByteString);
         procedure write_mapping_unlocked(relative_path : string; file_id : string);
-        function write_temp_stream_unlocked(source : TStream; expected_hash : string;
+        function write_temp_stream(source : TStream; expected_hash : string;
             out actual_hash : string) : string;
-        function write_temp_content_unlocked(content : RawByteString; expected_hash : string;
+        function write_temp_content(content : RawByteString; expected_hash : string;
             out actual_hash : string) : string;
+        function replace_live_file_unlocked(normalized_path : string;
+            prepared_path : string; content_hash : string;
+            expected_current_hash : string) : Int64;
     public
         constructor create(root_path : string);
         destructor destroy; override;
@@ -116,6 +134,12 @@ type
         procedure ensure_live_parent(relative_path : string);
         function file_exists(relative_path : string) : Boolean;
         function file_hash(relative_path : string) : string;
+        { Hash of the file behind an open live-file stream, from the persistent
+          index when the file is unchanged. Never holds the library lock while
+          reading content. }
+        function stream_hash(relative_path : string; stream : THandleStream;
+            cancel_query : Tnc_hash_cancel_query = nil) : string;
+        procedure flush_hash_index(only_if_due : Boolean = true);
         function file_matches(relative_path : string; size : Int64;
             content_hash : string) : Boolean;
         function file_id(relative_path : string) : string;
@@ -126,6 +150,11 @@ type
         function write_live_stream(relative_path : string; source : TStream;
             expected_hash : string;
             expected_current_hash : string = '') : Int64;
+        { Moves a fully written file on the library volume into place without
+          copying it. The caller vouches for content_hash. }
+        function commit_prepared_file(relative_path : string;
+            prepared_path : string; content_hash : string;
+            expected_current_hash : string) : Int64;
         function create_version(relative_path : string) : string;
         function list_versions(relative_path : string) : TStringList;
         procedure restore_version(relative_path : string; version_id : string);
@@ -144,6 +173,18 @@ type
         function list_file_entries_filtered(offset : Integer; limit : Integer;
             max_count : Integer; include_hash : Boolean; allowed_roots : TStrings;
             out total_count : Integer) : Tnc_file_entries;
+        { Key-based pages start after after_path in listing order (empty for
+          the first page), so files created or deleted while a client reads
+          the list cannot shift or repeat later pages. next_after is the
+          cursor for the following page. }
+        function list_file_entries_after(after_path : string;
+            limit : Integer; max_count : Integer; include_hash : Boolean;
+            allowed_roots : TStrings; out total_count : Integer;
+            out next_after : string; out has_more : Boolean) : Tnc_file_entries;
+        function list_directory_entries_after(after_path : string;
+            limit : Integer; max_count : Integer; visible_roots : TStrings;
+            out total_count : Integer; out next_after : string;
+            out has_more : Boolean) : Tnc_directory_entries;
 
         property root_path : string read f_root_path;
         property files_path : string read get_files_path;
@@ -166,17 +207,10 @@ uses
     nc_error_codes,
     nc_errors,
     nc_file_ops,
-    nc_hash,
-    nc_path_rules;
+    nc_path_rules,
+    nc_storage_schema;
 
 type
-    Tnc_file_hash_cache_item = class
-    public
-        content_hash : string;
-        modified_unix : Int64;
-        size : Int64;
-    end;
-
     Tnc_index_range = record
         first_index : Integer;
         last_index : Integer;
@@ -197,10 +231,7 @@ begin
     f_file_list_cache := TStringList.Create;
     f_file_list_cache.CaseSensitive := true;
     f_file_list_cache.Duplicates := dupError;
-    f_hash_cache := TStringList.Create;
-    f_hash_cache.CaseSensitive := true;
-    f_hash_cache.Duplicates := dupError;
-    f_hash_cache.Sorted := true;
+    f_hash_index := nil;
     f_listing_cache_valid := false;
     f_lock := TCriticalSection.Create;
     f_instance_lock := nil;
@@ -225,18 +256,10 @@ begin
 end;
 
 destructor Tnc_file_library.destroy;
-var
-    index : Integer;
 begin
+    f_hash_index.Free;
     f_instance_lock.Free;
     f_lock.Free;
-
-    for index := f_hash_cache.Count - 1 downto 0 do
-    begin
-        f_hash_cache.Objects[index].Free;
-    end;
-
-    f_hash_cache.Free;
     f_file_list_cache.Free;
     f_directory_list_cache.Free;
     inherited Destroy;
@@ -323,6 +346,7 @@ procedure Tnc_file_library.initialize;
 begin
     f_lock.Acquire;
     try
+        nc_register_trusted_link_root(f_root_path);
         nc_assert_path_has_no_links(f_root_path);
         nc_ensure_directory(f_root_path);
         nc_ensure_directory(files_path);
@@ -341,8 +365,15 @@ begin
         nc_assert_path_has_no_links(locks_path);
         nc_assert_path_has_no_links(index_path);
         acquire_instance_lock_unlocked;
+        nc_ensure_storage_schema(meta_path, tmp_path);
         recover_transactions_unlocked;
         cleanup_temp_files_unlocked;
+
+        if not Assigned(f_hash_index) then
+        begin
+            f_hash_index := Tnc_hash_index.create(
+                nc_join_path(meta_path, 'hashes'), tmp_path);
+        end;
     finally
         f_lock.Release;
     end;
@@ -644,122 +675,122 @@ end;
 
 procedure Tnc_file_library.remove_hash_cache_unlocked(
     relative_path : string);
-var
-    index : Integer;
-    item : TObject;
 begin
-    index := f_hash_cache.IndexOf(relative_path);
-
-    if index >= 0 then
+    if Assigned(f_hash_index) then
     begin
-        item := f_hash_cache.Objects[index];
-        f_hash_cache.Delete(index);
-        item.Free;
+        f_hash_index.remove(relative_path);
     end;
 end;
 
-function Tnc_file_library.get_cached_file_hash_unlocked(
-    relative_path : string; file_path : string; size : Int64;
-    modified_unix : Int64; known_hash : string) : string;
+procedure Tnc_file_library.seed_hash_unlocked(relative_path : string;
+    target_path : string; content_hash : string);
 var
-    cache_item : Tnc_file_hash_cache_item;
-    index : Integer;
+    fingerprint : string;
+    modified_unix : Int64;
+    size : Int64;
+    stream : TFileStream;
 begin
-    known_hash := LowerCase(Trim(known_hash));
+    remove_hash_cache_unlocked(relative_path);
 
-    if (known_hash <> '') and (not nc_is_sha256_hex(known_hash)) then
+    if not Assigned(f_hash_index) then
     begin
-        nc_raise_error(nc_error_storage_failure,
-            'Known file hash is invalid.');
-    end;
-
-    index := f_hash_cache.IndexOf(relative_path);
-
-    if index >= 0 then
-    begin
-        cache_item := Tnc_file_hash_cache_item(
-            f_hash_cache.Objects[index]);
-    end
-    else
-    begin
-        cache_item := Tnc_file_hash_cache_item.Create;
-        try
-            f_hash_cache.AddObject(relative_path, cache_item);
-        except
-            cache_item.Free;
-            raise;
-        end;
-    end;
-
-    if known_hash <> '' then
-    begin
-        result := known_hash;
-    end
-    else if (cache_item.size = size) and
-        (cache_item.modified_unix = modified_unix) and
-        nc_is_sha256_hex(cache_item.content_hash) then
-    begin
-        result := cache_item.content_hash;
         exit;
-    end
-    else
-    begin
-        result := nc_sha256_file(file_path);
     end;
 
-    cache_item.size := size;
-    cache_item.modified_unix := modified_unix;
-    cache_item.content_hash := result;
+    try
+        stream := TFileStream.Create(target_path, fmOpenRead or fmShareDenyNone);
+        try
+            if nc_handle_fingerprint(stream.Handle, fingerprint, size,
+                modified_unix) then
+            begin
+                f_hash_index.store(relative_path, fingerprint, content_hash);
+            end;
+        finally
+            stream.Free;
+        end;
+    except
+        { The index is a cache; the hash is recomputed on demand. }
+    end;
+end;
+
+{ Used only while the library lock is held for a conditional write. The index
+  normally answers; a miss hashes under the lock, as before. }
+function Tnc_file_library.current_hash_unlocked(relative_path : string;
+    target_path : string) : string;
+var
+    stream : TFileStream;
+begin
+    stream := TFileStream.Create(target_path, fmOpenRead or fmShareDenyWrite);
+    try
+        result := stream_hash(relative_path, stream);
+    finally
+        stream.Free;
+    end;
+end;
+
+function Tnc_file_library.stream_hash(relative_path : string;
+    stream : THandleStream; cancel_query : Tnc_hash_cancel_query) : string;
+var
+    fingerprint : string;
+    fingerprint_after : string;
+    modified_unix : Int64;
+    size : Int64;
+begin
+    if not nc_handle_fingerprint(stream.Handle, fingerprint, size,
+        modified_unix) then
+    begin
+        fingerprint := '';
+    end;
+
+    if (fingerprint <> '') and Assigned(f_hash_index) and
+        f_hash_index.lookup(relative_path, fingerprint, result) then
+    begin
+        exit;
+    end;
+
+    result := nc_sha256_stream(stream, cancel_query);
+
+    if (fingerprint <> '') and Assigned(f_hash_index) and
+        nc_handle_fingerprint(stream.Handle, fingerprint_after, size,
+        modified_unix) and (fingerprint_after = fingerprint) then
+    begin
+        f_hash_index.store(relative_path, fingerprint, result);
+    end;
+end;
+
+procedure Tnc_file_library.flush_hash_index(only_if_due : Boolean);
+begin
+    if Assigned(f_hash_index) then
+    begin
+        f_hash_index.flush(only_if_due);
+    end;
 end;
 
 function Tnc_file_library.file_hash(relative_path : string) : string;
 var
-    file_stream : TFileStream;
-    modified_time : TDateTime;
-    modified_unix : Int64;
     normalized_path : string;
-    target_path : string;
+    stream : TFileStream;
 begin
     f_lock.Acquire;
     try
         normalized_path := normalize_library_path_unlocked(relative_path);
-        target_path := live_file_path_unlocked(normalized_path);
-
-        if not SysUtils.FileExists(target_path) then
-        begin
-            nc_raise_error(nc_error_not_found, 'File not found.', 404);
-        end;
-
-        file_stream := TFileStream.Create(target_path,
-            fmOpenRead or fmShareDenyWrite);
-        try
-            if FileAge(target_path, modified_time, false) then
-            begin
-                modified_unix := DateTimeToUnix(modified_time, false);
-            end
-            else
-            begin
-                modified_unix := 0;
-            end;
-
-            result := get_cached_file_hash_unlocked(normalized_path,
-                target_path, file_stream.Size, modified_unix);
-        finally
-            file_stream.Free;
-        end;
     finally
         f_lock.Release;
+    end;
+
+    stream := open_live_file(normalized_path);
+    try
+        result := stream_hash(normalized_path, stream);
+    finally
+        stream.Free;
     end;
 end;
 
 function Tnc_file_library.file_matches(relative_path : string; size : Int64;
     content_hash : string) : Boolean;
 var
-    file_stream : TFileStream;
-    modified_time : TDateTime;
-    modified_unix : Int64;
     normalized_path : string;
-    target_path : string;
+    stream : TFileStream;
 begin
     result := false;
     content_hash := LowerCase(Trim(content_hash));
@@ -772,37 +803,34 @@ begin
     f_lock.Acquire;
     try
         normalized_path := normalize_library_path_unlocked(relative_path);
-        target_path := live_file_path_unlocked(normalized_path);
 
-        if not SysUtils.FileExists(target_path) then
+        if not SysUtils.FileExists(live_file_path_unlocked(normalized_path)) then
         begin
             exit;
         end;
+    finally
+        f_lock.Release;
+    end;
 
-        file_stream := TFileStream.Create(target_path,
-            fmOpenRead or fmShareDenyWrite);
-        try
-            if file_stream.Size <> size then
+    try
+        stream := open_live_file(normalized_path);
+    except
+        on err : Tnc_error do
+        begin
+            if err.http_status = 404 then
             begin
                 exit;
             end;
 
-            if FileAge(target_path, modified_time, false) then
-            begin
-                modified_unix := DateTimeToUnix(modified_time, false);
-            end
-            else
-            begin
-                modified_unix := 0;
-            end;
-
-            result := get_cached_file_hash_unlocked(normalized_path,
-                target_path, file_stream.Size, modified_unix) = content_hash;
-        finally
-            file_stream.Free;
+            raise;
         end;
+    end;
+
+    try
+        result := (stream.Size = size) and
+            (stream_hash(normalized_path, stream) = content_hash);
     finally
-        f_lock.Release;
+        stream.Free;
     end;
 end;
 
@@ -830,12 +858,32 @@ begin
     result := nc_sha256_string(normalize_library_path_unlocked(relative_path));
 end;
 
+{ The mapping file name is derived from the case-folded path, so two paths
+  that differ only in letter case share one mapping and the second is
+  rejected. Earlier releases folded only ASCII letters; such a mapping is
+  moved to the Unicode-folded name the first time the path is used. }
 function Tnc_file_library.file_id_mapping_path_unlocked(relative_path : string) : string;
 var
-    canonical_path : string;
+    legacy_path : string;
+    normalized_path : string;
 begin
-    canonical_path := LowerCase(normalize_library_path_unlocked(relative_path));
-    result := nc_join_path(index_path, nc_sha256_string(canonical_path) + '.meta');
+    normalized_path := normalize_library_path_unlocked(relative_path);
+    result := nc_join_path(index_path,
+        nc_sha256_string(nc_path_case_key(normalized_path)) + '.meta');
+
+    if SysUtils.FileExists(result) then
+    begin
+        exit;
+    end;
+
+    legacy_path := nc_join_path(index_path,
+        nc_sha256_string(LowerCase(normalized_path)) + '.meta');
+
+    if (legacy_path <> result) and SysUtils.FileExists(legacy_path) then
+    begin
+        nc_assert_path_has_no_links(legacy_path);
+        nc_atomic_move_file(legacy_path, result);
+    end;
 end;
 
 procedure Tnc_file_library.write_mapping_unlocked(relative_path : string; file_id : string);
@@ -1138,9 +1186,12 @@ begin
     result := nc_join_path(tmp_path, nc_make_unique_id + '.tmp');
 end;
 
-function Tnc_file_library.write_temp_stream_unlocked(source : TStream; expected_hash : string;
+function Tnc_file_library.write_temp_stream(source : TStream; expected_hash : string;
     out actual_hash : string) : string;
 var
+    buffer : PByte;
+    context : Tnc_sha256_context;
+    read_count : LongInt;
     temp_stream : TFileStream;
 begin
     expected_hash := Trim(expected_hash);
@@ -1153,11 +1204,27 @@ begin
 
     result := make_tmp_path_unlocked;
     temp_stream := nil;
+    buffer := nil;
 
     try
+        { Hash while copying instead of reading the copy back. }
         source.Position := 0;
         temp_stream := TFileStream.Create(result, fmCreate);
-        temp_stream.CopyFrom(source, 0);
+        GetMem(buffer, 1048576);
+        nc_sha256_init(context);
+
+        repeat
+            read_count := source.Read(buffer^, 1048576);
+
+            if read_count > 0 then
+            begin
+                temp_stream.WriteBuffer(buffer^, read_count);
+                nc_sha256_update(context, buffer, read_count);
+            end;
+        until read_count <= 0;
+
+        FreeMem(buffer);
+        buffer := nil;
 
         if not FileFlush(temp_stream.Handle) then
         begin
@@ -1165,7 +1232,7 @@ begin
         end;
 
         FreeAndNil(temp_stream);
-        actual_hash := nc_sha256_file(result);
+        actual_hash := nc_sha256_final_hex(context);
 
         if (expected_hash <> '') and (LowerCase(expected_hash) <> actual_hash) then
         begin
@@ -1173,6 +1240,11 @@ begin
                 'Uploaded content hash does not match.', 422);
         end;
     except
+        if Assigned(buffer) then
+        begin
+            FreeMem(buffer);
+        end;
+
         temp_stream.Free;
 
         if nc_path_exists(result) then
@@ -1184,7 +1256,7 @@ begin
     end;
 end;
 
-function Tnc_file_library.write_temp_content_unlocked(content : RawByteString;
+function Tnc_file_library.write_temp_content(content : RawByteString;
     expected_hash : string; out actual_hash : string) : string;
 var
     temp_stream : TFileStream;
@@ -1214,7 +1286,7 @@ begin
         end;
 
         FreeAndNil(temp_stream);
-        actual_hash := nc_sha256_file(result);
+        actual_hash := nc_sha256_string(content);
 
         if (expected_hash <> '') and (LowerCase(expected_hash) <> actual_hash) then
         begin
@@ -1233,8 +1305,8 @@ begin
     end;
 end;
 
-procedure Tnc_file_library.validate_expected_current_unlocked(target_path : string;
-    expected_hash : string);
+procedure Tnc_file_library.validate_expected_current_unlocked(
+    relative_path : string; target_path : string; expected_hash : string);
 var
     actual_hash : string;
 begin
@@ -1271,7 +1343,7 @@ begin
             'If-Match must contain a hexadecimal SHA-256 value or *.', 400);
     end;
 
-    actual_hash := nc_sha256_file(target_path);
+    actual_hash := current_hash_unlocked(relative_path, target_path);
 
     if (actual_hash <> expected_hash) then
     begin
@@ -1289,39 +1361,25 @@ function Tnc_file_library.write_live_file_checked(relative_path : string; conten
     expected_content_hash : string; expected_current_hash : string) : Int64;
 var
     actual_hash : string;
-    normalized_path : string;
-    target_path : string;
     temp_path : string;
 begin
-    f_lock.Acquire;
-    temp_path := '';
+    { The temporary copy and its hash are produced without the library lock. }
+    temp_path := write_temp_content(content, expected_content_hash, actual_hash);
     try
-        normalized_path := normalize_library_path_unlocked(relative_path);
-        target_path := live_file_path_unlocked(normalized_path);
-        find_file_id_unlocked(normalized_path, false);
-        validate_expected_current_unlocked(target_path, expected_current_hash);
-        temp_path := write_temp_content_unlocked(content, expected_content_hash, actual_hash);
-        result := Length(content);
-
-        if SysUtils.FileExists(target_path) then
-        begin
-            create_version_unlocked(normalized_path, false);
+        f_lock.Acquire;
+        try
+            result := replace_live_file_unlocked(
+                normalize_library_path_unlocked(relative_path), temp_path,
+                actual_hash, expected_current_hash);
+            temp_path := '';
+        finally
+            f_lock.Release;
         end;
-
-        ensure_parent_dir_unlocked(target_path);
-        nc_atomic_replace_file(temp_path, target_path);
-        temp_path := '';
-        remove_hash_cache_unlocked(normalized_path);
-        find_file_id_unlocked(normalized_path, true);
-        purge_old_versions_unlocked(normalized_path);
-        notify_change_unlocked(nc_library_file_upsert, normalized_path);
     finally
         if (temp_path <> '') and nc_path_exists(temp_path) then
         begin
             SysUtils.DeleteFile(temp_path);
         end;
-
-        f_lock.Release;
     end;
 end;
 
@@ -1330,51 +1388,84 @@ function Tnc_file_library.write_live_stream(relative_path : string;
     expected_current_hash : string) : Int64;
 var
     actual_hash : string;
-    normalized_path : string;
-    target_path : string;
     temp_path : string;
 begin
-    f_lock.Acquire;
-    temp_path := '';
+    temp_path := write_temp_stream(source, expected_hash, actual_hash);
     try
-        normalized_path := normalize_library_path_unlocked(relative_path);
-        target_path := live_file_path_unlocked(normalized_path);
-        find_file_id_unlocked(normalized_path, false);
-        validate_expected_current_unlocked(target_path,
-            expected_current_hash);
-        temp_path := write_temp_stream_unlocked(source, expected_hash, actual_hash);
-
-        with TFileStream.Create(temp_path, fmOpenRead or fmShareDenyWrite) do
+        f_lock.Acquire;
         try
-            result := Size;
+            result := replace_live_file_unlocked(
+                normalize_library_path_unlocked(relative_path), temp_path,
+                actual_hash, expected_current_hash);
+            temp_path := '';
         finally
-            Free;
+            f_lock.Release;
         end;
-
-        if SysUtils.FileExists(target_path) then
-        begin
-            create_version_unlocked(normalized_path, false);
-        end;
-
-        ensure_parent_dir_unlocked(target_path);
-        nc_atomic_replace_file(temp_path, target_path);
-        temp_path := '';
-        remove_hash_cache_unlocked(normalized_path);
-        find_file_id_unlocked(normalized_path, true);
-        purge_old_versions_unlocked(normalized_path);
-        notify_change_unlocked(nc_library_file_upsert, normalized_path);
     finally
         if (temp_path <> '') and nc_path_exists(temp_path) then
         begin
             SysUtils.DeleteFile(temp_path);
         end;
+    end;
+end;
 
+function Tnc_file_library.commit_prepared_file(relative_path : string;
+    prepared_path : string; content_hash : string;
+    expected_current_hash : string) : Int64;
+begin
+    content_hash := LowerCase(Trim(content_hash));
+
+    if not nc_is_sha256_hex(content_hash) then
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'Prepared content hash must be a hexadecimal SHA-256 value.', 400);
+    end;
+
+    f_lock.Acquire;
+    try
+        result := replace_live_file_unlocked(
+            normalize_library_path_unlocked(relative_path), prepared_path,
+            content_hash, expected_current_hash);
+    finally
         f_lock.Release;
     end;
 end;
 
+{ Versions the current file, renames the prepared file over it, and records
+  the known hash. The prepared file is consumed on success. }
+function Tnc_file_library.replace_live_file_unlocked(normalized_path : string;
+    prepared_path : string; content_hash : string;
+    expected_current_hash : string) : Int64;
+var
+    target_path : string;
+begin
+    target_path := live_file_path_unlocked(normalized_path);
+    find_file_id_unlocked(normalized_path, false);
+    validate_expected_current_unlocked(normalized_path, target_path,
+        expected_current_hash);
+
+    with TFileStream.Create(prepared_path, fmOpenRead or fmShareDenyWrite) do
+    try
+        result := Size;
+    finally
+        Free;
+    end;
+
+    if SysUtils.FileExists(target_path) then
+    begin
+        create_version_unlocked(normalized_path, false, true);
+    end;
+
+    ensure_parent_dir_unlocked(target_path);
+    nc_atomic_replace_file(prepared_path, target_path);
+    seed_hash_unlocked(normalized_path, target_path, content_hash);
+    find_file_id_unlocked(normalized_path, true);
+    purge_old_versions_unlocked(normalized_path);
+    notify_change_unlocked(nc_library_file_upsert, normalized_path);
+end;
+
 function Tnc_file_library.create_version_unlocked(relative_path : string;
-    purge_versions : Boolean) : string;
+    purge_versions : Boolean; live_file_replaced : Boolean) : string;
 var
     target_path : string;
     temp_path : string;
@@ -1397,8 +1488,19 @@ begin
     temp_path := make_tmp_path_unlocked;
 
     try
-        nc_copy_file_checked(target_path, temp_path);
-        nc_atomic_move_file(temp_path, version_path);
+        { The live file is renamed over right after this, so its current
+          inode can become the version without copying the content. }
+        if live_file_replaced and
+            nc_try_create_hard_link(target_path, temp_path) then
+        begin
+            nc_atomic_move_file(temp_path, version_path);
+        end
+        else
+        begin
+            nc_copy_file_checked(target_path, temp_path);
+            nc_atomic_move_file(temp_path, version_path);
+        end;
+
         temp_path := '';
 
         if purge_versions then
@@ -1608,13 +1710,15 @@ begin
         except
             recover_transaction_unlocked(transaction_path);
 
-            if SysUtils.FileExists(data_path) and
-                (not SysUtils.FileExists(file_path)) then
+            if (not SysUtils.FileExists(data_path)) or
+                SysUtils.FileExists(file_path) then
             begin
-                exit;
+                raise;
             end;
 
-            raise;
+            { The file reached the trash, so the delete counts as done and
+              must still be published and drop its cached state. }
+            remove_hash_cache_unlocked(normalized_path);
         end;
 
         notify_change_unlocked(nc_library_file_delete,
@@ -1688,13 +1792,16 @@ begin
         except
             recover_transaction_unlocked(transaction_path);
 
-            if SysUtils.FileExists(target_path) and
-                (not SysUtils.FileExists(source_path)) then
+            if (not SysUtils.FileExists(target_path)) or
+                SysUtils.FileExists(source_path) then
             begin
-                exit;
+                raise;
             end;
 
-            raise;
+            { The file reached its destination, so the move counts as done
+              and must still be published. }
+            remove_hash_cache_unlocked(source_relative);
+            remove_hash_cache_unlocked(target_relative);
         end;
 
         notify_change_unlocked(nc_library_file_delete,
@@ -2179,6 +2286,52 @@ begin
     end;
 end;
 
+function nc_visible_count_before(const ranges : Tnc_index_ranges;
+    source_index : Integer) : Integer;
+var
+    index : Integer;
+    last_index : Integer;
+begin
+    result := 0;
+
+    for index := 0 to Length(ranges) - 1 do
+    begin
+        last_index := ranges[index].last_index;
+
+        if last_index > source_index then
+        begin
+            last_index := source_index;
+        end;
+
+        if last_index > ranges[index].first_index then
+        begin
+            Inc(result, last_index - ranges[index].first_index);
+        end;
+    end;
+end;
+
+{ Visible offset of the first entry that sorts after after_path. }
+function nc_visible_offset_after(list : TStringList;
+    const ranges : Tnc_index_ranges; after_path : string) : Integer;
+var
+    source_index : Integer;
+begin
+    if after_path = '' then
+    begin
+        result := 0;
+        exit;
+    end;
+
+    source_index := nc_listing_lower_bound(list, after_path);
+
+    if (source_index < list.Count) and (list[source_index] = after_path) then
+    begin
+        Inc(source_index);
+    end;
+
+    result := nc_visible_count_before(ranges, source_index);
+end;
+
 function nc_visible_source_indexes(const ranges : Tnc_index_ranges;
     offset : Integer; limit : Integer;
     out total_count : Integer) : Tnc_integer_array;
@@ -2241,11 +2394,35 @@ function Tnc_file_library.list_directory_entries_filtered(offset : Integer;
     limit : Integer; max_count : Integer; visible_roots : TStrings;
     out total_count : Integer) : Tnc_directory_entries;
 var
+    has_more : Boolean;
+    next_after : string;
+begin
+    result := list_directory_page(false, '', offset, limit, max_count,
+        visible_roots, total_count, next_after, has_more);
+end;
+
+function Tnc_file_library.list_directory_entries_after(after_path : string;
+    limit : Integer; max_count : Integer; visible_roots : TStrings;
+    out total_count : Integer; out next_after : string;
+    out has_more : Boolean) : Tnc_directory_entries;
+begin
+    result := list_directory_page(true, after_path, 0, limit, max_count,
+        visible_roots, total_count, next_after, has_more);
+end;
+
+function Tnc_file_library.list_directory_page(use_after : Boolean;
+    after_path : string; offset : Integer; limit : Integer;
+    max_count : Integer; visible_roots : TStrings;
+    out total_count : Integer; out next_after : string;
+    out has_more : Boolean) : Tnc_directory_entries;
+var
     index : Integer;
     ranges : Tnc_index_ranges;
     source_indexes : Tnc_integer_array;
 begin
     result := nil;
+    next_after := '';
+    has_more := false;
 
     if (offset < 0) or (limit < 1) or (limit > 1000) then
     begin
@@ -2258,6 +2435,13 @@ begin
         ensure_listing_cache_unlocked(max_count);
         ranges := nc_build_visible_ranges(f_directory_list_cache,
             visible_roots, true);
+
+        if use_after then
+        begin
+            offset := nc_visible_offset_after(f_directory_list_cache, ranges,
+                after_path);
+        end;
+
         source_indexes := nc_visible_source_indexes(ranges, offset,
             limit, total_count);
         SetLength(result, Length(source_indexes));
@@ -2267,6 +2451,14 @@ begin
             result[index].relative_path :=
                 f_directory_list_cache[source_indexes[index]];
         end;
+
+        if Length(source_indexes) > 0 then
+        begin
+            next_after := f_directory_list_cache[
+                source_indexes[Length(source_indexes) - 1]];
+        end;
+
+        has_more := offset + Length(source_indexes) < total_count;
     finally
         f_lock.Release;
     end;
@@ -2276,14 +2468,42 @@ function Tnc_file_library.list_file_entries_filtered(offset : Integer;
     limit : Integer; max_count : Integer; include_hash : Boolean;
     allowed_roots : TStrings; out total_count : Integer) : Tnc_file_entries;
 var
-    file_path : string;
-    file_stream : TFileStream;
+    has_more : Boolean;
+    next_after : string;
+begin
+    result := list_file_page(false, '', offset, limit, max_count,
+        include_hash, allowed_roots, total_count, next_after, has_more);
+end;
+
+function Tnc_file_library.list_file_entries_after(after_path : string;
+    limit : Integer; max_count : Integer; include_hash : Boolean;
+    allowed_roots : TStrings; out total_count : Integer;
+    out next_after : string; out has_more : Boolean) : Tnc_file_entries;
+begin
+    result := list_file_page(true, after_path, 0, limit, max_count,
+        include_hash, allowed_roots, total_count, next_after, has_more);
+end;
+
+function Tnc_file_library.list_file_page(use_after : Boolean;
+    after_path : string; offset : Integer; limit : Integer;
+    max_count : Integer; include_hash : Boolean; allowed_roots : TStrings;
+    out total_count : Integer; out next_after : string;
+    out has_more : Boolean) : Tnc_file_entries;
+var
+    count : Integer;
+    entries : Tnc_file_entries;
+    file_paths : array of string;
+    fingerprint : string;
     index : Integer;
-    modified_time : TDateTime;
+    modified_unix : Int64;
     ranges : Tnc_index_ranges;
+    size : Int64;
     source_indexes : Tnc_integer_array;
+    stream : TFileStream;
 begin
     result := nil;
+    next_after := '';
+    has_more := false;
 
     if (offset < 0) or (limit < 1) or (limit > 1000) then
     begin
@@ -2291,51 +2511,101 @@ begin
             'Invalid listing offset or limit.', 400);
     end;
 
+    { Resolve the page under the lock, then read sizes and hashes without it
+      so one large unhashed file cannot stall every other request. }
     f_lock.Acquire;
     try
         ensure_listing_cache_unlocked(max_count);
         ranges := nc_build_visible_ranges(f_file_list_cache,
             allowed_roots, false);
+
+        if use_after then
+        begin
+            offset := nc_visible_offset_after(f_file_list_cache, ranges,
+                after_path);
+        end;
+
         source_indexes := nc_visible_source_indexes(ranges, offset,
             limit, total_count);
-        SetLength(result, Length(source_indexes));
+        SetLength(entries, Length(source_indexes));
+        SetLength(file_paths, Length(source_indexes));
+
+        { The cursor covers every resolved path, including any file that
+          disappears before it is read below. }
+        if Length(source_indexes) > 0 then
+        begin
+            next_after := f_file_list_cache[
+                source_indexes[Length(source_indexes) - 1]];
+        end;
+
+        has_more := offset + Length(source_indexes) < total_count;
 
         for index := 0 to Length(source_indexes) - 1 do
         begin
-            result[index].relative_path :=
+            entries[index].relative_path :=
                 f_file_list_cache[source_indexes[index]];
-            file_path := live_file_path_unlocked(result[index].relative_path);
-            file_stream := TFileStream.Create(file_path,
-                fmOpenRead or fmShareDenyWrite);
-            try
-                result[index].size := file_stream.Size;
-            finally
-                file_stream.Free;
-            end;
-
-            if FileAge(file_path, modified_time, false) then
-            begin
-                result[index].modified_unix :=
-                    DateTimeToUnix(modified_time, false);
-            end
-            else
-            begin
-                result[index].modified_unix := 0;
-            end;
-
-            if include_hash then
-            begin
-                result[index].sha256 := get_cached_file_hash_unlocked(
-                    result[index].relative_path, file_path,
-                    result[index].size, result[index].modified_unix);
-            end
-            else
-            begin
-                result[index].sha256 := '';
-            end;
+            file_paths[index] := live_file_path_unlocked(
+                entries[index].relative_path);
         end;
     finally
         f_lock.Release;
+    end;
+
+    count := 0;
+
+    for index := 0 to Length(entries) - 1 do
+    begin
+        try
+            stream := TFileStream.Create(file_paths[index],
+                fmOpenRead or fmShareDenyWrite);
+        except
+            { Removed or replaced since the page was resolved; the change
+              journal reports it separately. }
+            continue;
+        end;
+
+        try
+            if not nc_handle_fingerprint(stream.Handle, fingerprint, size,
+                modified_unix) then
+            begin
+                size := stream.Size;
+                modified_unix := 0;
+            end;
+
+            entries[index].size := size;
+            entries[index].modified_unix := modified_unix;
+
+            if include_hash then
+            begin
+                entries[index].sha256 := stream_hash(
+                    entries[index].relative_path, stream);
+            end
+            else
+            begin
+                entries[index].sha256 := '';
+            end;
+        finally
+            stream.Free;
+        end;
+
+        if count <> index then
+        begin
+            entries[count] := entries[index];
+        end;
+
+        Inc(count);
+    end;
+
+    SetLength(entries, count);
+    result := entries;
+
+    if include_hash then
+    begin
+        try
+            flush_hash_index(true);
+        except
+            { The index is a cache; it is saved again later. }
+        end;
     end;
 end;
 

@@ -32,9 +32,13 @@ type
         f_change_head : Integer;
         f_changes : TList;
         f_lock : SyncObjs.TCriticalSection;
+        f_started : Boolean;
         f_root_path : string;
         {$IFDEF WINDOWS}
-        f_directory_handle : THandle;
+        { Manual-reset event set by destroy. The read is overlapped and the
+          thread waits on this event too, so a stop request can never be
+          missed between checking Terminated and starting the next read. }
+        f_stop_event : THandle;
         procedure enqueue_windows_buffer(buffer : Pointer;
             byte_count : LongWord);
         {$ENDIF}
@@ -86,34 +90,41 @@ begin
     f_change_head := 0;
     f_lock := SyncObjs.TCriticalSection.Create;
     {$IFDEF WINDOWS}
-    f_directory_handle := INVALID_HANDLE_VALUE;
+    f_stop_event := CreateEvent(nil, true, false, nil);
+
+    if f_stop_event = 0 then
+    begin
+        RaiseLastOSError;
+    end;
     {$ENDIF}
 end;
 
 destructor Tnc_directory_watcher.destroy;
 var
-    directory_handle : THandle;
     index : Integer;
 begin
     Terminate;
     {$IFDEF WINDOWS}
-    f_lock.Acquire;
-    try
-        directory_handle := f_directory_handle;
-
-        if directory_handle <> INVALID_HANDLE_VALUE then
-        begin
-            CancelIoEx(directory_handle, nil);
-        end;
-    finally
-        f_lock.Release;
+    if f_stop_event <> 0 then
+    begin
+        SetEvent(f_stop_event);
     end;
     {$ENDIF}
 
-    if not Finished then
+    { A thread that was never started (or whose constructor failed) is
+      ended by the inherited destructor; WaitFor would block forever. }
+    if f_started and (not Finished) then
     begin
         WaitFor;
     end;
+
+    {$IFDEF WINDOWS}
+    if f_stop_event <> 0 then
+    begin
+        CloseHandle(f_stop_event);
+        f_stop_event := 0;
+    end;
+    {$ENDIF}
 
     f_lock.Acquire;
     try
@@ -137,6 +148,7 @@ end;
 
 procedure Tnc_directory_watcher.start;
 begin
+    f_started := true;
     inherited Start;
 end;
 
@@ -287,40 +299,86 @@ const
     notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME or
         FILE_NOTIFY_CHANGE_DIR_NAME or FILE_NOTIFY_CHANGE_SIZE or
         FILE_NOTIFY_CHANGE_LAST_WRITE or FILE_NOTIFY_CHANGE_CREATION;
+    nc_error_notify_enum_dir = 1022;
 var
-    buffer : array[0..65535] of Byte;
-    bytes_returned : LongWord;
+    { LongWord elements keep the buffer DWORD-aligned as overlapped
+      ReadDirectoryChangesW requires; 64 KiB is the limit for shares. }
+    buffer : array[0..16383] of LongWord;
+    bytes_returned : DWord;
     directory_handle : THandle;
+    io_event : THandle;
+    overlapped : TOverlapped;
     root_wide : UnicodeString;
+    wait_handles : array[0..1] of THandle;
+    wait_result : DWord;
 begin
-    root_wide := UTF8Decode(f_root_path);
-    directory_handle := CreateFileW(PWideChar(root_wide),
-        FILE_LIST_DIRECTORY, FILE_SHARE_READ or FILE_SHARE_WRITE or
-        FILE_SHARE_DELETE, nil, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS, 0);
+    io_event := CreateEvent(nil, true, false, nil);
 
-    if directory_handle = INVALID_HANDLE_VALUE then
+    if io_event = 0 then
     begin
         enqueue_change(nc_directory_change_overflow, '');
         exit;
     end;
 
-    f_lock.Acquire;
-    try
-        f_directory_handle := directory_handle;
-    finally
-        f_lock.Release;
+    root_wide := UTF8Decode(f_root_path);
+    directory_handle := CreateFileW(PWideChar(root_wide),
+        FILE_LIST_DIRECTORY, FILE_SHARE_READ or FILE_SHARE_WRITE or
+        FILE_SHARE_DELETE, nil, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS or FILE_FLAG_OVERLAPPED, 0);
+
+    if directory_handle = INVALID_HANDLE_VALUE then
+    begin
+        CloseHandle(io_event);
+        enqueue_change(nc_directory_change_overflow, '');
+        exit;
     end;
 
     try
         while not Terminated do
         begin
-            bytes_returned := 0;
+            FillChar(overlapped, SizeOf(overlapped), 0);
+            ResetEvent(io_event);
+            overlapped.hEvent := io_event;
 
             if not ReadDirectoryChangesW(directory_handle, @buffer[0],
-                SizeOf(buffer), true, notify_filter, @bytes_returned,
-                nil, nil) then
+                SizeOf(buffer), true, notify_filter, nil, @overlapped,
+                nil) then
             begin
+                if not Terminated then
+                begin
+                    enqueue_change(nc_directory_change_overflow, '');
+                end;
+
+                break;
+            end;
+
+            wait_handles[0] := io_event;
+            wait_handles[1] := f_stop_event;
+            wait_result := WaitForMultipleObjects(2, @wait_handles[0], false,
+                INFINITE);
+
+            if wait_result <> WAIT_OBJECT_0 then
+            begin
+                { Stopping, or the wait failed: cancel the read and let it
+                  finish before the buffer goes out of scope. }
+                CancelIoEx(directory_handle, @overlapped);
+                GetOverlappedResult(directory_handle, overlapped,
+                    bytes_returned, true);
+                break;
+            end;
+
+            bytes_returned := 0;
+
+            if not GetOverlappedResult(directory_handle, overlapped,
+                bytes_returned, false) then
+            begin
+                if GetLastError = nc_error_notify_enum_dir then
+                begin
+                    { Too many changes for the buffer. }
+                    enqueue_change(nc_directory_change_overflow, '');
+                    continue;
+                end;
+
                 if not Terminated then
                 begin
                     enqueue_change(nc_directory_change_overflow, '');
@@ -339,17 +397,8 @@ begin
             end;
         end;
     finally
-        f_lock.Acquire;
-        try
-            if f_directory_handle = directory_handle then
-            begin
-                f_directory_handle := INVALID_HANDLE_VALUE;
-            end;
-
-            CloseHandle(directory_handle);
-        finally
-            f_lock.Release;
-        end;
+        CloseHandle(directory_handle);
+        CloseHandle(io_event);
     end;
 end;
 {$ELSE}

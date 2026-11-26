@@ -88,7 +88,7 @@ interface
 uses
   SysUtils, Classes,
   {$IFDEF DELPHI23_UP} AnsiStrings, {$ENDIF}
-  blcksock, synsock, synautil,
+  blcksock, synsock, synautil, synaip,
   ssl_openssl3_lib;
 
 type
@@ -106,6 +106,7 @@ type
     function Prepare(server:Boolean): Boolean;
     function LoadPFX(pfxdata: ansistring): Boolean;
     function CreateSelfSignedCert(Host: string): Boolean; override;
+    function TimedOut(err: integer): Boolean;
   public
     {:See @inherited}
     constructor Create(const Value: TTCPBlockSocket); override;
@@ -519,7 +520,11 @@ begin
     end;
     if SNIHost<>'' then
     begin
-      SSLCtrl(Fssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, PAnsiChar(AnsiString(SNIHost)));
+      { Lazync: RFC 6066 does not allow IP literals in SNI. SSL_set1_host
+        still verifies them, as IP addresses, in OpenSSL 3. A host name
+        never contains ':' (IsIP6 rejects forms such as '2001:db8::'). }
+      if not ((Pos(':', SNIHost) > 0) or IsIP(SNIHost)) then
+        SSLCtrl(Fssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, PAnsiChar(AnsiString(SNIHost)));
       if SslSet1Host(Fssl, PAnsiChar(AnsiString(SNIHost))) <> 1 then
       begin
         SSLCheck;
@@ -626,6 +631,21 @@ begin
   Result := True;
 end;
 
+{ Lazync: OpenSSL auto-retries on a blocking socket, so a read or write
+  asks to be repeated only when the socket's SO_RCVTIMEO/SO_SNDTIMEO
+  expired (EAGAIN on Unix). Repeating it would wait forever on a stalled
+  peer; report a timeout instead. }
+function TSSLOpenSSL3.TimedOut(err: integer): Boolean;
+begin
+  Result := ((err = SSL_ERROR_WANT_READ) or (err = SSL_ERROR_WANT_WRITE)) and
+    (not FSocket.NonBlockMode);
+  if Result then
+  begin
+    FLastError := err;
+    FLastErrorDesc := 'The TLS connection timed out.';
+  end;
+end;
+
 function TSSLOpenSSL3.SendBuffer(Buffer: TMemory; Len: Integer): Integer;
 var
   err: integer;
@@ -635,6 +655,11 @@ begin
   repeat
     Result := SslWrite(FSsl, Buffer , Len);
     err := SslGetError(FSsl, Result);
+    if TimedOut(err) then
+    begin
+      Result := 0;
+      Exit;
+    end;
   until (err <> SSL_ERROR_WANT_READ) and (err <> SSL_ERROR_WANT_WRITE);
   if err = SSL_ERROR_ZERO_RETURN then
     Result := 0
@@ -652,6 +677,11 @@ begin
   repeat
     Result := SslRead(FSsl, Buffer , Len);
     err := SslGetError(FSsl, Result);
+    if TimedOut(err) then
+    begin
+      Result := 0;
+      Exit;
+    end;
   until (err <> SSL_ERROR_WANT_READ) and (err <> SSL_ERROR_WANT_WRITE);
   if err = SSL_ERROR_ZERO_RETURN then
     Result := 0

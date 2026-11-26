@@ -12,5 +12,12 @@ exports
     nc_dll_register_server name 'DllRegisterServer',
     nc_dll_unregister_server name 'DllUnregisterServer';
 
+{$IFDEF NC_RELEASE_BUILD}
+{$I lazync_overlay_version_resource.inc}
+{$ENDIF}
+
 begin
+    { Explorer calls the overlay handlers from threads the FPC RTL did not
+      create, so BeginThread never enables locked reference counting. }
+    IsMultiThread := true;
 end.

@@ -300,14 +300,25 @@ end;
 
 function Tnc_overlay_class_factory.LockServer(lock_server : LongBool) : HResult;
     stdcall;
+var
+    current_count : LongInt;
 begin
     if lock_server then
     begin
         InterlockedIncrement(nc_overlay_lock_count);
     end
-    else if nc_overlay_lock_count > 0 then
+    else
     begin
-        InterlockedDecrement(nc_overlay_lock_count);
+        { Decrement only while positive, without a check-then-act race. }
+        repeat
+            current_count := nc_overlay_lock_count;
+
+            if current_count <= 0 then
+            begin
+                break;
+            end;
+        until InterlockedCompareExchange(nc_overlay_lock_count,
+            current_count - 1, current_count) = current_count;
     end;
 
     result := S_OK;

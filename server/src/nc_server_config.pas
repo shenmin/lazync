@@ -4,6 +4,8 @@ unit nc_server_config;
 
 interface
 
+function nc_ipv4_address_valid(value : string) : Boolean;
+
 type
     Tnc_server_config = class
     private
@@ -20,6 +22,7 @@ type
         f_allow_insecure_http : Boolean;
         f_password_iterations : Integer;
         f_session_lifetime_minutes : Integer;
+        f_trusted_proxies : string;
         f_web_secure_cookie : Boolean;
         f_max_connections : Integer;
         f_max_file_bytes : Int64;
@@ -31,6 +34,7 @@ type
         procedure validate;
     public
         constructor create;
+        function is_trusted_proxy(address : string) : Boolean;
         procedure load_defaults;
         procedure load_from_file(config_path : string);
         procedure write_example(config_path : string);
@@ -54,6 +58,9 @@ type
             write f_session_lifetime_minutes;
         property web_secure_cookie : Boolean read f_web_secure_cookie
             write f_web_secure_cookie;
+        { Comma-separated IPv4 addresses whose X-Forwarded-For is trusted. }
+        property trusted_proxies : string read f_trusted_proxies
+            write f_trusted_proxies;
         property max_connections : Integer read f_max_connections write f_max_connections;
         property max_file_bytes : Int64 read f_max_file_bytes
             write f_max_file_bytes;
@@ -97,6 +104,7 @@ begin
     f_password_iterations := 600000;
     f_session_lifetime_minutes := 1440;
     f_web_secure_cookie := false;
+    f_trusted_proxies := '';
     f_max_connections := 16;
     f_max_file_bytes := 2000000000000;
     f_max_chunk_bytes := 8388608;
@@ -125,8 +133,72 @@ begin
     end;
 end;
 
+function nc_ipv4_address_valid(value : string) : Boolean;
+var
+    octet : Integer;
+    octet_count : Integer;
+    octet_text : string;
+    separator_position : Integer;
+begin
+    result := false;
+    octet_count := 0;
+    value := value + '.';
+
+    while value <> '' do
+    begin
+        separator_position := Pos('.', value);
+        octet_text := Copy(value, 1, separator_position - 1);
+        Delete(value, 1, separator_position);
+        Inc(octet_count);
+
+        if (octet_text = '') or (Length(octet_text) > 3) or
+            (not TryStrToInt(octet_text, octet)) or (octet < 0) or
+            (octet > 255) or (IntToStr(octet) <> octet_text) then
+        begin
+            exit;
+        end;
+    end;
+
+    result := octet_count = 4;
+end;
+
+function Tnc_server_config.is_trusted_proxy(address : string) : Boolean;
+var
+    entries : TStringList;
+    index : Integer;
+begin
+    result := false;
+    address := Trim(address);
+
+    if (address = '') or (f_trusted_proxies = '') then
+    begin
+        exit;
+    end;
+
+    entries := TStringList.Create;
+    try
+        entries.StrictDelimiter := true;
+        entries.Delimiter := ',';
+        entries.QuoteChar := #0;
+        entries.DelimitedText := f_trusted_proxies;
+
+        for index := 0 to entries.Count - 1 do
+        begin
+            if Trim(entries[index]) = address then
+            begin
+                result := true;
+                exit;
+            end;
+        end;
+    finally
+        entries.Free;
+    end;
+end;
+
 procedure Tnc_server_config.validate;
 var
+    entries : TStringList;
+    index : Integer;
     is_loopback : Boolean;
 begin
     f_address := Trim(f_address);
@@ -236,6 +308,30 @@ begin
         end;
     end;
 
+    f_trusted_proxies := Trim(f_trusted_proxies);
+
+    if f_trusted_proxies <> '' then
+    begin
+        entries := TStringList.Create;
+        try
+            entries.StrictDelimiter := true;
+            entries.Delimiter := ',';
+            entries.QuoteChar := #0;
+            entries.DelimitedText := f_trusted_proxies;
+
+            for index := 0 to entries.Count - 1 do
+            begin
+                if not nc_ipv4_address_valid(Trim(entries[index])) then
+                begin
+                    nc_raise_error(nc_error_config_invalid,
+                        'Security trusted_proxies must list IPv4 addresses separated by commas.');
+                end;
+            end;
+        finally
+            entries.Free;
+        end;
+    end;
+
     is_loopback := (LowerCase(f_address) = 'localhost') or
         (f_address = '127.0.0.1') or (f_address = '::1');
 
@@ -301,6 +397,8 @@ begin
             'session_lifetime_minutes', f_session_lifetime_minutes);
         f_web_secure_cookie := ini_file.ReadBool('security',
             'web_secure_cookie', f_web_secure_cookie);
+        f_trusted_proxies := ini_file.ReadString('security',
+            'trusted_proxies', f_trusted_proxies);
         f_max_connections := ini_file.ReadInteger('limits',
             'max_connections', f_max_connections);
         f_max_file_bytes := ini_file.ReadInt64('limits',
@@ -361,6 +459,8 @@ begin
             f_session_lifetime_minutes);
         ini_file.WriteBool('security', 'web_secure_cookie',
             f_web_secure_cookie);
+        ini_file.WriteString('security', 'trusted_proxies',
+            f_trusted_proxies);
         ini_file.WriteInteger('limits', 'max_connections', f_max_connections);
         ini_file.WriteInt64('limits', 'max_file_bytes', f_max_file_bytes);
         ini_file.WriteInt64('limits', 'max_chunk_bytes', f_max_chunk_bytes);

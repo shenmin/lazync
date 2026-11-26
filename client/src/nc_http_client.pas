@@ -37,8 +37,10 @@ type
             timeout_ms : Integer; contains_credentials : Boolean = false;
             response_target : TStream = nil;
             response_limit : Int64 = -1; range_start : Int64 = -1;
-            expected_response_hash : string = '') : Tnc_http_result;
+            expected_response_hash : string = '';
+            range_length : Int64 = -1) : Tnc_http_result;
         function find_ca_file : string;
+        procedure apply_socket_timeouts(sender : TObject);
     public
         constructor create;
         function get_text(url : string; timeout_ms : Integer) : Tnc_http_result;
@@ -47,8 +49,12 @@ type
         function get_stream(url : string; output_stream : TStream;
             max_response_bytes : Int64;
             timeout_ms : Integer) : Tnc_http_result;
+        { Requests exactly range_length bytes starting at range_start of the
+          file version named by expected_content_hash and appends them to
+          output_stream. On a connection failure after a matching 206
+          response, the bytes already received are kept. }
         function get_stream_range(url : string; output_stream : TStream;
-            range_start : Int64; max_response_bytes : Int64;
+            range_start : Int64; range_length : Int64;
             expected_content_hash : string;
             timeout_ms : Integer) : Tnc_http_result;
         function post_json(url : string; content : RawByteString;
@@ -88,6 +94,9 @@ uses
     ssl_openssl3_lib;
 
 const
+    { Bounds TCP connect and each TLS handshake step; without it a server
+      that accepts the connection but never answers blocks indefinitely. }
+    nc_http_connect_timeout_ms = 15000;
     nc_max_http_text_response_bytes = 8388608;
     nc_max_http_file_response_bytes = Int64(2000000000000);
 
@@ -472,7 +481,8 @@ function Tnc_http_client.execute_request(method : string; url : string;
     input_stream : TStream; expected_current_hash : string;
     timeout_ms : Integer; contains_credentials : Boolean;
     response_target : TStream; response_limit : Int64;
-    range_start : Int64; expected_response_hash : string) : Tnc_http_result;
+    range_start : Int64; expected_response_hash : string;
+    range_length : Int64) : Tnc_http_result;
 var
     ca_path : string;
     host : string;
@@ -536,7 +546,9 @@ begin
     end;
 
     if (range_start < -1) or
-        ((range_start >= 0) and (method <> 'GET')) then
+        ((range_start >= 0) and (method <> 'GET')) or
+        ((range_length >= 0) and ((range_start < 0) or (range_length < 1) or
+        (range_start > High(Int64) - range_length))) then
     begin
         result.error_code := 'invalid_range';
         result.error_message := 'A byte range is only valid for GET requests.';
@@ -720,6 +732,19 @@ begin
             http := THTTPSend.Create;
             try
                 http.Timeout := timeout_ms;
+                http.Sock.ConnectionTimeout := nc_http_connect_timeout_ms;
+
+                if timeout_ms < nc_http_connect_timeout_ms then
+                begin
+                    http.Sock.ConnectionTimeout := timeout_ms;
+                end;
+
+                { Also bound blocking TLS reads and writes, which a select
+                  on the socket alone cannot interrupt. Synapse drops socket
+                  options set before the socket exists, so they are applied
+                  after each connect. }
+                http.Sock.Tag := timeout_ms;
+                http.Sock.OnAfterConnect := @apply_socket_timeouts;
                 http.UserAgent := f_user_agent;
                 http.OutputStream := http_output;
 
@@ -751,13 +776,16 @@ begin
 
                 if range_start >= 0 then
                 begin
-                    if range_start = 0 then
+                    if range_length > 0 then
                     begin
-                        http.Headers.Add('Range: bytes=0-');
+                        http.Headers.Add('Range: bytes=' +
+                            IntToStr(range_start) + '-' +
+                            IntToStr(range_start + range_length - 1));
                     end
                     else
                     begin
-                        http.RangeStart := range_start;
+                        http.Headers.Add('Range: bytes=' +
+                            IntToStr(range_start) + '-');
                     end;
                 end;
 
@@ -900,6 +928,11 @@ begin
     result := execute_request('GET', url, nil, '', timeout_ms);
 end;
 
+procedure Tnc_http_client.apply_socket_timeouts(sender : TObject);
+begin
+    TTCPBlockSocket(sender).SetTimeout(TTCPBlockSocket(sender).Tag);
+end;
+
 function Tnc_http_client.probe_certificate(url : string;
     timeout_ms : Integer) : Tnc_http_result;
 var
@@ -1015,6 +1048,7 @@ begin
             exit;
         end;
 
+        socket.SetTimeout(timeout_ms);
         socket.SSL.VerifyCert := false;
         socket.SSL.SNIHost := host;
         socket.SSLDoConnect;
@@ -1073,9 +1107,10 @@ end;
 
 function Tnc_http_client.get_stream_range(url : string;
     output_stream : TStream; range_start : Int64;
-    max_response_bytes : Int64; expected_content_hash : string;
+    range_length : Int64; expected_content_hash : string;
     timeout_ms : Integer) : Tnc_http_result;
 var
+    expected_range : string;
     original_size : Int64;
     response_is_expected_range : Boolean;
 begin
@@ -1090,7 +1125,9 @@ begin
     end;
 
     if (range_start < 0) or (output_stream.Size <> range_start) or
-        (output_stream.Position <> range_start) then
+        (output_stream.Position <> range_start) or (range_length < 1) or
+        (range_length > nc_max_http_file_response_bytes) or
+        (range_start > High(Int64) - range_length) then
     begin
         result.error_code := 'invalid_range';
         result.error_message :=
@@ -1107,14 +1144,15 @@ begin
     end;
 
     original_size := output_stream.Size;
+    expected_range := 'bytes ' + IntToStr(range_start) + '-' +
+        IntToStr(range_start + range_length - 1) + '/';
     result := execute_request('GET', url, nil, '', timeout_ms, false,
-        output_stream, max_response_bytes, range_start,
-        expected_content_hash);
+        output_stream, range_length, range_start,
+        expected_content_hash, range_length);
 
     response_is_expected_range := (result.status_code = 206) and
-        (Copy(LowerCase(result.content_range), 1,
-        Length('bytes ' + IntToStr(range_start) + '-')) =
-        LowerCase('bytes ' + IntToStr(range_start) + '-')) and
+        (Copy(LowerCase(Trim(result.content_range)), 1,
+        Length(expected_range)) = expected_range) and
         (nc_normalize_http_etag(result.etag) =
         expected_content_hash);
 

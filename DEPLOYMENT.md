@@ -30,17 +30,138 @@ Windows client still refuses to send a password over such a connection.
 
 ## Requirements
 
-- Linux with a systemd-based service manager for the supplied unit.
-- Free Pascal 3.2.2 or a compatible release to build from source.
+- A Linux x86_64 host. CI release candidates are built on Ubuntu 22.04
+  (glibc 2.35). An older NAS must use a package built and tested against an
+  equal or older glibc baseline.
+- `systemd` for the default system installation, or Bash, `nohup`, and `setsid`
+  for a directory-confined standalone installation.
 - OpenSSL 3 libraries when using built-in TLS. Free Pascal 3.2.2 resolves the
   unversioned `libssl.so` and `libcrypto.so` loader names; on Debian/Ubuntu,
   install `libssl-dev` as well as `openssl`/`libssl3` so those names exist.
 - A certificate whose SAN matches the exact DNS name or IP address used by the
   client.
 
+Free Pascal, source code, and test tools are not required when installing the
+binary release archive. They are required only to build a release locally.
+
 For a public IP that changes, use a DDNS hostname and automate certificate
 renewal at the reverse proxy. For LAN access, use split DNS or a router that
 supports NAT loopback so clients can keep one certificate-valid hostname.
+
+## Verify And Extract A Binary Release
+
+```bash
+sha256sum -c SHA256SUMS.txt
+tar -xzf lazync-server-VERSION-linux-x86_64.tar.gz
+cd lazync-server-VERSION-linux-x86_64
+sha256sum -c SHA256SUMS
+```
+
+The outer checksum authenticates the downloaded archive once release signing is
+configured. The checksum inside the archive detects an incomplete or damaged
+extraction. `install.sh` repeats the complete inner verification before it
+creates or changes an installation. Do not install a package whose checksum
+fails.
+
+## Systemd Installation
+
+Run the packaged installer as root:
+
+```bash
+sudo ./install.sh
+```
+
+It creates the `lazync` service account, generates a private configuration with
+a random administrator password, installs the hardened unit, enables the
+service, and waits until the server reports that its HTTP listener is ready.
+The fixed layout is:
+
+```text
+/opt/lazync/releases/VERSION/lazync_server
+/opt/lazync/current -> releases/VERSION
+/opt/lazync/previous -> releases/PREVIOUS_VERSION
+/etc/lazync/lazync-server.ini
+/srv/lazync/default/
+/var/log/lazync/lazync-server.log
+/var/lib/lazync/
+```
+
+The generated configuration uses loopback HTTP for an HTTPS reverse proxy. Read
+`admin_password` directly from `/etc/lazync/lazync-server.ini`; the installer
+does not print it. Check the service with:
+
+```bash
+sudo systemctl status lazync-server
+sudo journalctl -u lazync-server -f
+```
+
+Use `--no-start` to install and validate files without enabling or starting the
+service. Start it after the reverse proxy is ready.
+
+## Directory-Confined NAS Installation
+
+When the NAS must not modify `/opt`, `/etc`, `/srv`, or systemd, choose an
+absolute private prefix:
+
+```text
+PREFIX/
+  current -> releases/VERSION
+  previous -> releases/PREVIOUS_VERSION
+  releases/
+  config/lazync-server.ini
+  library/
+  logs/
+  home/
+  run/
+  tmp/
+  lazyncctl
+  install.sh
+  uninstall.sh
+```
+
+Install and start entirely below that prefix:
+
+```bash
+./install.sh --mode standalone --prefix /volume1/apps/lazync
+/volume1/apps/lazync/lazyncctl status
+```
+
+For startup after a NAS reboot, schedule this exact command in the NAS task
+scheduler:
+
+```bash
+/volume1/apps/lazync/lazyncctl start
+```
+
+## Upgrade, Rollback, And Uninstall
+
+Extract a newer archive outside the installation root and run its `install.sh`
+with the same mode and prefix. Configuration, TLS material, account metadata,
+current files, and history are not replaced. The installer validates the new
+binary and configuration, stops the old process gracefully, switches `current`,
+and waits for native readiness. If startup fails, it restores the prior target
+and starts it again.
+
+Explicit rollback swaps `current` and `previous`:
+
+```bash
+sudo /opt/lazync/install.sh --mode systemd --rollback
+/volume1/apps/lazync/install.sh --mode standalone \
+  --prefix /volume1/apps/lazync --rollback
+```
+
+Default uninstall removes programs and service registration but preserves all
+configuration, logs, files, history, and account metadata:
+
+```bash
+sudo /opt/lazync/uninstall.sh --mode systemd
+/volume1/apps/lazync/uninstall.sh --mode standalone \
+  --prefix /volume1/apps/lazync
+```
+
+Permanent data removal additionally requires both `--purge-data` and
+`--confirm-purge DELETE-LAZYNC-DATA`. Back up and verify the library before
+using those arguments.
 
 ## Build From Source
 
@@ -48,56 +169,14 @@ supports NAT loopback so clients can keep one certificate-valid hostname.
 git clone https://github.com/shenmin/lazync.git /tmp/lazync-src
 cd /tmp/lazync-src
 bash ./scripts/build_linux.sh
+bash ./scripts/package_linux.sh
 ```
 
-The script compiles the server from the public source tree. The resulting binary is:
+`package_linux.sh` requires a clean Git worktree by default and produces the
+binary archive and `SHA256SUMS.txt` under `build/release/linux`. Use
+`--allow-dirty` only for local development artifacts.
 
-```text
-build/linux/server/lazync_server
-```
-
-## Filesystem Layout
-
-Recommended layout:
-
-```text
-/opt/lazync/lazync_server
-/etc/lazync/lazync-server.ini
-/etc/lazync/tls/cert.pem
-/etc/lazync/tls/key.pem
-/srv/lazync/default/
-/var/log/lazync/lazync-server.log
-```
-
-Create the service account and directories:
-
-```bash
-sudo useradd --system --home /var/lib/lazync --shell /usr/sbin/nologin lazync
-sudo install -d -o root -g root -m 0755 /opt/lazync
-sudo install -d -o root -g lazync -m 0750 /etc/lazync
-sudo install -d -o lazync -g lazync -m 0700 /srv/lazync/default
-sudo install -d -o lazync -g lazync -m 0750 /var/log/lazync
-sudo install -o root -g root -m 0755 \
-  build/linux/server/lazync_server /opt/lazync/lazync_server
-```
-
-## Generate Configuration
-
-Generate the configuration as root, then make it read-only to the service
-account:
-
-```bash
-sudo /opt/lazync/lazync_server \
-  --write-example-config /etc/lazync/lazync-server.ini
-sudo chown root:lazync /etc/lazync/lazync-server.ini
-sudo chmod 0640 /etc/lazync/lazync-server.ini
-```
-
-The command generates a random persistent `admin_password`. It remains in the
-INI and is synchronized to the account database on every service start. Do not
-reuse the checked-in example with an empty password.
-
-### Recommended: HTTPS Reverse Proxy
+## Recommended: HTTPS Reverse Proxy
 
 Keep Lazync on loopback:
 
@@ -126,6 +205,7 @@ allow_insecure_http=0
 password_iterations=600000
 session_lifetime_minutes=1440
 web_secure_cookie=1
+trusted_proxies=127.0.0.1
 
 [limits]
 max_connections=16
@@ -146,6 +226,14 @@ the first resource-control layer for a WAN-facing deployment.
 Configure HSTS at the proxy after HTTPS is verified; the backend cannot add it
 when it sees only loopback HTTP.
 
+The proxy must append the client address to `X-Forwarded-For` (Nginx:
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`; Caddy does this
+by default). `trusted_proxies` lists the IPv4 addresses whose forwarded header
+Lazync believes; the generated reverse-proxy configuration lists `127.0.0.1`.
+Without it, every request appears to come from the proxy, and repeated failed
+sign-ins from anyone would temporarily block that account for everyone. Do not
+list an address that untrusted clients can connect from directly.
+
 Start Lazync and sign in at `https://sync.example.net/web/login` with the
 configured administrator. Create the required accounts and directory grants
 under **Users**. Do not remove `admin_password`: it is the root-managed recovery
@@ -155,7 +243,7 @@ in `<library_path>/.lazync/users.json` for normal login verification.
 Account passwords require at least 8 valid UTF-8 characters and at most 512
 UTF-8 bytes. Eight ASCII characters meet the minimum.
 
-### Alternative: Built-In HTTPS
+## Alternative: Built-In HTTPS
 
 Built-in HTTPS is appropriate for a trusted LAN or VPN. For a port exposed to
 the public Internet, use the reverse-proxy layout above so malformed headers,
@@ -176,7 +264,7 @@ renewal requires replacing the files and restarting the service.
 Validate before every restart:
 
 ```bash
-sudo -u lazync /opt/lazync/lazync_server \
+sudo -u lazync /opt/lazync/current/lazync_server \
   --config /etc/lazync/lazync-server.ini --check-config
 ```
 
@@ -253,7 +341,7 @@ sudo install -o root -g root -m 0644 server.crt \
   /etc/lazync/tls/cert.pem
 sudo install -o lazync -g lazync -m 0600 server.key \
   /etc/lazync/tls/key.pem
-sudo -u lazync /opt/lazync/lazync_server \
+sudo -u lazync /opt/lazync/current/lazync_server \
   --config /etc/lazync/lazync-server.ini --check-config
 sudo systemctl restart lazync-server
 ```
@@ -329,65 +417,14 @@ generic "disable certificate verification" option.
 - Keep certificate expiry monitoring outside Lazync and renew before expiry.
   Validate the configured files with `--check-config` before every restart.
 
-## systemd
+## Service Operation
 
-Install the hardened unit:
-
-```bash
-sudo install -o root -g root -m 0644 \
-  packaging/systemd/lazync-server.service \
-  /etc/systemd/system/lazync-server.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now lazync-server
-```
-
-If storage or log paths differ from the recommended layout, update both the
-configuration and `ReadWritePaths` in the unit.
-
-Inspect startup and requests:
-
-```bash
-systemctl status lazync-server
-journalctl -u lazync-server -f
-```
-
-The application also writes rotating files at configured `log_file` (10 MiB,
-five backups).
-
-## Directory-Confined NAS Deployment
-
-If the NAS does not allow changes under `/etc` or systemd, keep the complete
-runtime under one private prefix:
-
-```text
-PREFIX/
-  lazyncctl
-  bin/lazync_server
-  config/lazync-server.ini
-  home/
-  library/
-  logs/
-  pki/
-  run/
-  tmp/
-```
-
-Copy `packaging/standalone/lazyncctl` to `PREFIX/lazyncctl`, make it executable,
-and place the binary and configuration at the paths shown above. The controller
-keeps all application-generated files under `PREFIX` and detaches the server
-from the SSH session:
-
-```bash
-chmod 0755 PREFIX/lazyncctl
-PREFIX/lazyncctl start
-PREFIX/lazyncctl status
-PREFIX/lazyncctl restart
-PREFIX/lazyncctl stop
-```
-
-This layout does not provide automatic startup after a NAS reboot. Use the NAS
-task scheduler to run `PREFIX/lazyncctl start` if its scheduler can execute a
-script without moving Lazync files outside the prefix.
+The systemd unit applies filesystem and kernel hardening, waits up to 30 seconds
+for graceful SIGTERM shutdown, and restarts after unexpected failure. The
+application also writes rotating files at configured `log_file` (10 MiB, five
+backups). Do not run a second controller or service against the same library;
+the library lock rejects it, but duplicate process management remains an
+operator error.
 
 ## Router And Firewall
 

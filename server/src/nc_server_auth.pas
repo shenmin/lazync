@@ -55,6 +55,7 @@ type
         f_initialized : Boolean;
         f_lock : TObject;
         f_managed_admin_username : string;
+        f_password_checks : Integer;
         f_password_iterations : Integer;
         f_sessions : TObject;
         f_session_lifetime_seconds : Int64;
@@ -68,7 +69,12 @@ type
             now_unix : Int64; out session_token : string;
             device_id : string = '') : TObject;
         function find_account_unlocked(account_id : string) : TObject;
+        function attempt_blocked_unlocked(key : string;
+            now_unix : Int64) : Boolean;
+        procedure clear_attempt_unlocked(key : string);
         function find_attempt_unlocked(key : string) : TObject;
+        function record_failure_unlocked(key : string; limit : Integer;
+            now_unix : Int64) : Boolean;
         function find_device_unlocked(device_id : string;
             out user_object : TObject) : TObject;
         function find_user_unlocked(username : string) : TObject;
@@ -93,9 +99,10 @@ type
         function issue_device(username : string; device_name : string;
             out device_id : string; out device_token : string) : Boolean;
         function refresh_device(device_id : string; device_token : string;
-            out session_token : string; out context : Tnc_auth_context) : Boolean;
-        function revoke_device(device_id : string;
-            device_token : string) : Boolean;
+            remote_address : string; out session_token : string;
+            out context : Tnc_auth_context) : Tnc_login_status;
+        function revoke_device(device_id : string; device_token : string;
+            remote_address : string) : Tnc_login_status;
         function list_users : Tnc_auth_user_infos;
         function get_user(username : string; out user_info : Tnc_auth_user_info) : Boolean;
         procedure create_user(username : string; password : string;
@@ -143,8 +150,16 @@ const
     nc_max_users_file_bytes = 4194304;
     nc_max_sessions = 4096;
     nc_max_sessions_per_user = 16;
+    { Failed sign-ins per user name and source address. }
     nc_login_failure_limit = 5;
+    { Failed sign-ins per source address across all user names. }
+    nc_login_address_failure_limit = 30;
+    { Failed device refreshes or revocations per source address. }
+    nc_device_address_failure_limit = 30;
     nc_login_window_seconds = 300;
+    nc_max_login_attempts = 8192;
+    { PBKDF2 is deliberately expensive; bound the CPU any client can consume. }
+    nc_max_concurrent_password_checks = 4;
     nc_max_device_name_bytes = 128;
 
 type
@@ -520,6 +535,7 @@ begin
     try
         parts.StrictDelimiter := true;
         parts.Delimiter := '$';
+        parts.QuoteChar := #0;
         parts.DelimitedText := encoded_hash;
 
         if (parts.Count <> 4) or (parts[0] <> 'pbkdf2-sha256') or
@@ -556,6 +572,7 @@ begin
     try
         parts.StrictDelimiter := true;
         parts.Delimiter := '$';
+        parts.QuoteChar := #0;
         parts.DelimitedText := encoded_hash;
 
         if (parts.Count = 4) and (parts[0] = 'pbkdf2-sha256') and
@@ -723,8 +740,14 @@ begin
 
     f_users := TObjectList.Create(true);
     f_sessions := TObjectList.Create(true);
-    f_attempts := TObjectList.Create(true);
+    f_attempts := TStringList.Create;
+    TStringList(f_attempts).CaseSensitive := true;
+    TStringList(f_attempts).UseLocale := false;
+    TStringList(f_attempts).Duplicates := dupError;
+    TStringList(f_attempts).OwnsObjects := true;
+    TStringList(f_attempts).Sorted := true;
     f_lock := TCriticalSection.Create;
+    f_password_checks := 0;
     f_dummy_password_hash := 'pbkdf2-sha256$' +
         IntToStr(f_password_iterations) +
         '$0123456789abcdef0123456789abcdef$' +
@@ -738,7 +761,7 @@ end;
 destructor Tnc_auth_manager.destroy;
 begin
     f_dummy_password_hash := '';
-    TObjectList(f_attempts).Free;
+    TStringList(f_attempts).Free;
     TObjectList(f_sessions).Free;
     TObjectList(f_users).Free;
     TCriticalSection(f_lock).Free;
@@ -814,20 +837,91 @@ end;
 
 function Tnc_auth_manager.find_attempt_unlocked(key : string) : TObject;
 var
-    attempt : Tnc_login_attempt;
     index : Integer;
 begin
-    result := nil;
+    index := TStringList(f_attempts).IndexOf(key);
 
-    for index := 0 to TObjectList(f_attempts).Count - 1 do
+    if index < 0 then
     begin
-        attempt := Tnc_login_attempt(TObjectList(f_attempts)[index]);
+        result := nil;
+    end
+    else
+    begin
+        result := TStringList(f_attempts).Objects[index];
+    end;
+end;
 
-        if attempt.key = key then
+function Tnc_auth_manager.attempt_blocked_unlocked(key : string;
+    now_unix : Int64) : Boolean;
+var
+    attempt : Tnc_login_attempt;
+begin
+    attempt := Tnc_login_attempt(find_attempt_unlocked(key));
+    result := Assigned(attempt) and (attempt.blocked_until_unix > now_unix);
+end;
+
+procedure Tnc_auth_manager.clear_attempt_unlocked(key : string);
+var
+    index : Integer;
+begin
+    index := TStringList(f_attempts).IndexOf(key);
+
+    if index >= 0 then
+    begin
+        TStringList(f_attempts).Delete(index);
+    end;
+end;
+
+{ Records one failure and returns true when the key is now blocked. The table
+  is bounded; when it is full the least recently seen entry is evicted. }
+function Tnc_auth_manager.record_failure_unlocked(key : string;
+    limit : Integer; now_unix : Int64) : Boolean;
+var
+    attempt : Tnc_login_attempt;
+    attempts : TStringList;
+    index : Integer;
+    oldest_index : Integer;
+begin
+    attempts := TStringList(f_attempts);
+    attempt := Tnc_login_attempt(find_attempt_unlocked(key));
+
+    if not Assigned(attempt) then
+    begin
+        if attempts.Count >= nc_max_login_attempts then
         begin
-            result := attempt;
-            exit;
+            oldest_index := 0;
+
+            for index := 1 to attempts.Count - 1 do
+            begin
+                if Tnc_login_attempt(attempts.Objects[index]).last_seen_unix <
+                    Tnc_login_attempt(attempts.Objects[oldest_index]).last_seen_unix then
+                begin
+                    oldest_index := index;
+                end;
+            end;
+
+            attempts.Delete(oldest_index);
         end;
+
+        attempt := Tnc_login_attempt.Create;
+        attempt.key := key;
+        attempt.window_started_unix := now_unix;
+        attempts.AddObject(key, attempt);
+    end
+    else if attempt.window_started_unix < now_unix - nc_login_window_seconds then
+    begin
+        attempt.failure_count := 0;
+        attempt.window_started_unix := now_unix;
+        attempt.blocked_until_unix := 0;
+    end;
+
+    Inc(attempt.failure_count);
+    attempt.last_seen_unix := now_unix;
+    result := attempt.failure_count >= limit;
+
+    if result then
+    begin
+        attempt.blocked_until_unix := now_unix + nc_login_window_seconds;
     end;
 end;
 
@@ -850,13 +944,14 @@ var
     attempt : Tnc_login_attempt;
     index : Integer;
 begin
-    for index := TObjectList(f_attempts).Count - 1 downto 0 do
+    for index := TStringList(f_attempts).Count - 1 downto 0 do
     begin
-        attempt := Tnc_login_attempt(TObjectList(f_attempts)[index]);
+        attempt := Tnc_login_attempt(TStringList(f_attempts).Objects[index]);
 
-        if attempt.last_seen_unix < now_unix - (nc_login_window_seconds * 2) then
+        if (attempt.last_seen_unix < now_unix - (nc_login_window_seconds * 2)) and
+            (attempt.blocked_until_unix <= now_unix) then
         begin
-            TObjectList(f_attempts).Delete(index);
+            TStringList(f_attempts).Delete(index);
         end;
     end;
 end;
@@ -1372,35 +1467,40 @@ function Tnc_auth_manager.login(username : string; password : string;
     remote_address : string; out session_token : string;
     out context : Tnc_auth_context) : Tnc_login_status;
 var
-    attempt : Tnc_login_attempt;
-    attempt_key : string;
+    address_blocked : Boolean;
+    address_key : string;
     current_hash : string;
     current_username : string;
-    index : Integer;
     now_unix : Int64;
     password_valid : Boolean;
     user : Tnc_auth_user;
+    user_blocked : Boolean;
+    user_key : string;
 begin
     session_token := '';
     nc_clear_auth_context(context);
     result := nc_login_invalid;
     current_username := Trim(username);
-    attempt_key := LowerCase(Copy(current_username, 1, 128)) + #1 +
-        Copy(Trim(remote_address), 1, 128);
+    remote_address := LowerCase(Copy(Trim(remote_address), 1, 128));
+    user_key := 'u'#1 + LowerCase(Copy(current_username, 1, 128)) + #1 +
+        remote_address;
+    address_key := 'a'#1 + remote_address;
     now_unix := nc_now_unix;
     current_hash := '';
 
     TCriticalSection(f_lock).Acquire;
     try
         prune_attempts_unlocked(now_unix);
-        attempt := Tnc_login_attempt(find_attempt_unlocked(attempt_key));
 
-        if Assigned(attempt) and (attempt.blocked_until_unix > now_unix) then
+        if attempt_blocked_unlocked(user_key, now_unix) or
+            attempt_blocked_unlocked(address_key, now_unix) or
+            (f_password_checks >= nc_max_concurrent_password_checks) then
         begin
             result := nc_login_rate_limited;
             exit;
         end;
 
+        Inc(f_password_checks);
         user := Tnc_auth_user(find_user_unlocked(current_username));
 
         if Assigned(user) and user.enabled then
@@ -1417,54 +1517,38 @@ begin
         current_hash := f_dummy_password_hash;
     end;
 
-    password_valid := nc_password_verify(password, current_hash);
+    try
+        password_valid := nc_password_verify(password, current_hash);
+    except
+        TCriticalSection(f_lock).Acquire;
+        Dec(f_password_checks);
+        TCriticalSection(f_lock).Release;
+        raise;
+    end;
+
     now_unix := nc_now_unix;
     TCriticalSection(f_lock).Acquire;
     try
+        Dec(f_password_checks);
         user := Tnc_auth_user(find_user_unlocked(current_username));
 
         if password_valid and Assigned(user) and user.enabled and
             nc_constant_time_equal(user.password_hash, current_hash) then
         begin
-            for index := TObjectList(f_attempts).Count - 1 downto 0 do
-            begin
-                attempt := Tnc_login_attempt(TObjectList(f_attempts)[index]);
-
-                if attempt.key = attempt_key then
-                begin
-                    TObjectList(f_attempts).Delete(index);
-                end;
-            end;
-
+            clear_attempt_unlocked(user_key);
             context := build_context_unlocked(user,
                 create_session_unlocked(user, now_unix, session_token));
             result := nc_login_success;
             exit;
         end;
 
-        attempt := Tnc_login_attempt(find_attempt_unlocked(attempt_key));
+        user_blocked := record_failure_unlocked(user_key,
+            nc_login_failure_limit, now_unix);
+        address_blocked := record_failure_unlocked(address_key,
+            nc_login_address_failure_limit, now_unix);
 
-        if not Assigned(attempt) then
+        if user_blocked or address_blocked then
         begin
-            attempt := Tnc_login_attempt.Create;
-            attempt.key := attempt_key;
-            attempt.window_started_unix := now_unix;
-            TObjectList(f_attempts).Add(attempt);
-        end
-        else if attempt.window_started_unix < now_unix -
-            nc_login_window_seconds then
-        begin
-            attempt.failure_count := 0;
-            attempt.window_started_unix := now_unix;
-            attempt.blocked_until_unix := 0;
-        end;
-
-        Inc(attempt.failure_count);
-        attempt.last_seen_unix := now_unix;
-
-        if attempt.failure_count >= nc_login_failure_limit then
-        begin
-            attempt.blocked_until_unix := now_unix + nc_login_window_seconds;
             result := nc_login_rate_limited;
         end;
     finally
@@ -1632,9 +1716,12 @@ begin
 end;
 
 function Tnc_auth_manager.refresh_device(device_id : string;
-    device_token : string; out session_token : string;
-    out context : Tnc_auth_context) : Boolean;
+    device_token : string; remote_address : string;
+    out session_token : string;
+    out context : Tnc_auth_context) : Tnc_login_status;
 var
+    address_key : string;
+    credential_valid : Boolean;
     device : Tnc_auth_device;
     old_last_used_unix : Int64;
     now_unix : Int64;
@@ -1642,29 +1729,51 @@ var
     user_object : TObject;
     user : Tnc_auth_user;
 begin
-    result := false;
+    result := nc_login_invalid;
     session_token := '';
     nc_clear_auth_context(context);
     device_id := LowerCase(Trim(device_id));
+    address_key := 'd'#1 + LowerCase(Copy(Trim(remote_address), 1, 128));
+    credential_valid := nc_auth_identifier_valid(device_id) and
+        (Length(device_token) >= 32) and (Length(device_token) <= 512);
+    token_hash := '';
 
-    if (not nc_auth_identifier_valid(device_id)) or
-        (Length(device_token) < 32) or (Length(device_token) > 512) then
+    if credential_valid then
     begin
-        exit;
+        token_hash := nc_sha256_string(device_token);
     end;
 
-    token_hash := nc_sha256_string(device_token);
     now_unix := nc_now_unix;
     TCriticalSection(f_lock).Acquire;
     try
-        device := Tnc_auth_device(find_device_unlocked(device_id,
-            user_object));
-        user := Tnc_auth_user(user_object);
+        prune_attempts_unlocked(now_unix);
+
+        if attempt_blocked_unlocked(address_key, now_unix) then
+        begin
+            result := nc_login_rate_limited;
+            exit;
+        end;
+
+        device := nil;
+        user := nil;
+
+        if credential_valid then
+        begin
+            device := Tnc_auth_device(find_device_unlocked(device_id,
+                user_object));
+            user := Tnc_auth_user(user_object);
+        end;
 
         if (not Assigned(device)) or (not Assigned(user)) or
             (not user.enabled) or
             (not nc_constant_time_equal(device.token_hash, token_hash)) then
         begin
+            if record_failure_unlocked(address_key,
+                nc_device_address_failure_limit, now_unix) then
+            begin
+                result := nc_login_rate_limited;
+            end;
+
             exit;
         end;
 
@@ -1680,7 +1789,7 @@ begin
         context := build_context_unlocked(user,
             create_session_unlocked(user, now_unix, session_token,
             device.device_id));
-        result := true;
+        result := nc_login_success;
     finally
         TCriticalSection(f_lock).Release;
         token_hash := '';
@@ -1689,39 +1798,65 @@ begin
 end;
 
 function Tnc_auth_manager.revoke_device(device_id : string;
-    device_token : string) : Boolean;
+    device_token : string; remote_address : string) : Tnc_login_status;
 var
+    address_key : string;
+    credential_valid : Boolean;
     device : Tnc_auth_device;
     index : Integer;
+    now_unix : Int64;
     token_hash : string;
     user_object : TObject;
     user : Tnc_auth_user;
 begin
-    result := false;
+    result := nc_login_invalid;
     device_id := LowerCase(Trim(device_id));
+    address_key := 'd'#1 + LowerCase(Copy(Trim(remote_address), 1, 128));
+    credential_valid := nc_auth_identifier_valid(device_id) and
+        (Length(device_token) >= 32) and (Length(device_token) <= 512);
+    token_hash := '';
 
-    if (not nc_auth_identifier_valid(device_id)) or
-        (Length(device_token) < 32) or (Length(device_token) > 512) then
+    if credential_valid then
     begin
-        exit;
+        token_hash := nc_sha256_string(device_token);
     end;
 
-    token_hash := nc_sha256_string(device_token);
+    now_unix := nc_now_unix;
     TCriticalSection(f_lock).Acquire;
     try
-        device := Tnc_auth_device(find_device_unlocked(device_id,
-            user_object));
-        user := Tnc_auth_user(user_object);
+        prune_attempts_unlocked(now_unix);
 
-        if not Assigned(device) then
+        if attempt_blocked_unlocked(address_key, now_unix) then
         begin
-            result := true;
+            result := nc_login_rate_limited;
             exit;
         end;
 
-        if (not Assigned(user)) or
+        device := nil;
+        user := nil;
+
+        if credential_valid then
+        begin
+            device := Tnc_auth_device(find_device_unlocked(device_id,
+                user_object));
+            user := Tnc_auth_user(user_object);
+
+            if not Assigned(device) then
+            begin
+                result := nc_login_success;
+                exit;
+            end;
+        end;
+
+        if (not Assigned(device)) or (not Assigned(user)) or
             (not nc_constant_time_equal(device.token_hash, token_hash)) then
         begin
+            if record_failure_unlocked(address_key,
+                nc_device_address_failure_limit, now_unix) then
+            begin
+                result := nc_login_rate_limited;
+            end;
+
             exit;
         end;
 
@@ -1743,7 +1878,7 @@ begin
         end;
 
         device.Free;
-        result := true;
+        result := nc_login_success;
     finally
         TCriticalSection(f_lock).Release;
         token_hash := '';

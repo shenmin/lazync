@@ -2,8 +2,15 @@
 
 set -euo pipefail
 
-runtime_root="${LAZYNC_RUNTIME_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-server_bin="$runtime_root/bin/lazync_server"
+# Physical paths (pwd -P) match the prefix the installer recorded, also when
+# the NAS volume is reached through a symbolic link such as /share.
+runtime_root="${LAZYNC_RUNTIME_ROOT:-$(dirname "${BASH_SOURCE[0]}")}"
+runtime_root="$(cd -P -- "$runtime_root" && pwd -P)"
+server_bin="${LAZYNC_SERVER_BIN:-$runtime_root/current/lazync_server}"
+
+if [[ ! -e "$server_bin" && -x "$runtime_root/bin/lazync_server" ]]; then
+    server_bin="$runtime_root/bin/lazync_server"
+fi
 config_file="${LAZYNC_CONFIG:-$runtime_root/config/lazync-server.ini}"
 home_dir="$runtime_root/home"
 log_dir="$runtime_root/logs"
@@ -13,6 +20,7 @@ pid_file="$run_dir/lazync-server.pid"
 stdin_file="$run_dir/stdin"
 stdout_log="$log_dir/stdout.log"
 stderr_log="$log_dir/stderr.log"
+ready_file="$run_dir/ready"
 
 read_pid()
 {
@@ -30,6 +38,20 @@ process_is_server()
     local pid="$1"
 
     kill -0 "$pid" 2>/dev/null || return 1
+
+    # BusyBox ps has no -p option, so the program path is read from /proc.
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        command_line=""
+        # The process may exit between the checks; that is a "no".
+        IFS= read -r -d '' command_line < "/proc/$pid/cmdline" 2>/dev/null || true
+
+        if [[ "$command_line" == "$server_bin" ]]; then
+            return 0
+        fi
+
+        return 1
+    fi
+
     command_line="$(ps -p "$pid" -o args= 2>/dev/null || true)"
 
     case "$command_line" in
@@ -44,6 +66,7 @@ process_is_server()
 
 start_server()
 {
+    local attempt
     local pid
     local pid_temp
 
@@ -78,9 +101,11 @@ start_server()
 
     "$server_bin" --config "$config_file" --check-config >/dev/null
     : > "$stdin_file"
+    rm -f -- "$ready_file"
 
     HOME="$home_dir" TMPDIR="$temp_dir" \
     nohup setsid "$server_bin" --config "$config_file" \
+        --ready-file "$ready_file" \
         < "$stdin_file" >> "$stdout_log" 2>> "$stderr_log" &
     pid=$!
     pid_temp="$pid_file.$pid"
@@ -88,16 +113,26 @@ start_server()
     chmod 0600 "$pid_temp"
     mv -f -- "$pid_temp" "$pid_file"
 
-    sleep 1
+    for attempt in {1..240}; do
+        if [[ -f "$ready_file" ]]; then
+            rm -f -- "$ready_file"
+            echo "Lazync server started (PID $pid)."
+            return 0
+        fi
 
-    if ! process_is_server "$pid"; then
-        rm -f -- "$pid_file"
-        echo "Lazync server failed to remain running." >&2
-        tail -n 40 "$stderr_log" >&2 || true
-        return 1
-    fi
+        if ! process_is_server "$pid"; then
+            rm -f -- "$pid_file" "$ready_file"
+            echo "Lazync server failed to remain running." >&2
+            tail -n 40 "$stderr_log" >&2 || true
+            return 1
+        fi
 
-    echo "Lazync server started (PID $pid)."
+        sleep 0.25
+    done
+
+    echo "Lazync server did not become ready within 60 seconds." >&2
+    stop_server >/dev/null 2>&1 || true
+    return 1
 }
 
 stop_server()
@@ -120,6 +155,7 @@ stop_server()
     for attempt in {1..40}; do
         if ! kill -0 "$pid" 2>/dev/null; then
             rm -f -- "$pid_file"
+            rm -f -- "$ready_file"
             echo "Lazync server stopped."
             return 0
         fi

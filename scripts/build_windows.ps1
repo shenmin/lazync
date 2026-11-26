@@ -1,7 +1,8 @@
 param(
     [string]$LazarusDir = $env:LAZARUS_DIR,
     [string]$OpenSslBinDir = $env:OPENSSL_BIN_DIR,
-    [string]$ClientOutputDir = ""
+    [string]$ClientOutputDir = "",
+    [switch]$RequireClean
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,7 @@ if ([string]::IsNullOrWhiteSpace($LazarusDir)) {
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+. (Join-Path $PSScriptRoot "lib\release_common.ps1")
 $lazbuild = Join-Path $LazarusDir "lazbuild.exe"
 $fpcRoot = Join-Path $LazarusDir "fpc"
 $fpc = Get-ChildItem -Path $fpcRoot -Filter "fpc.exe" -Recurse `
@@ -55,6 +57,14 @@ else {
 
 $clientOutputExe = Join-Path $clientOutputDir "lazync_client.exe"
 $overlayDll = Join-Path $buildOverlay "lazync_overlay.dll"
+$generatedRoot = Join-Path $buildRoot "generated"
+$generatedWindows = Join-Path $generatedRoot "windows"
+$versionInclude = Join-Path $generatedRoot "nc_build_version.inc"
+$clientVersionResource = Join-Path $generatedWindows `
+    "lazync_client_version.res"
+$overlayVersionResource = Join-Path $generatedWindows `
+    "lazync_overlay_version.res"
+$windres = Join-Path (Split-Path -Parent $fpc) "windres.exe"
 
 function Invoke-Checked {
     param(
@@ -110,18 +120,48 @@ function Copy-OpenSslRuntime {
 }
 
 $openSslRuntimeDir = Resolve-OpenSslBinDir -PreferredPath $OpenSslBinDir
+
+# Version metadata comes from VERSION and the Git commit, as in official
+# releases; scripts/package_windows.ps1 checks it before packaging.
+$releaseInfo = Get-LazyncReleaseInfo -Root $root -RequireClean:$RequireClean
+Write-LazyncPascalVersionInclude -ReleaseInfo $releaseInfo `
+    -OutputPath $versionInclude
+Write-LazyncWindowsVersionResource -ReleaseInfo $releaseInfo `
+    -FileType Application -OriginalFileName "lazync_client.exe" `
+    -Description "Lazync Windows Client" `
+    -ResourcePath $clientVersionResource -WindresPath $windres
+Write-LazyncWindowsVersionResource -ReleaseInfo $releaseInfo `
+    -FileType Dll -OriginalFileName "lazync_overlay.dll" `
+    -Description "Lazync Explorer Status Overlay" `
+    -ResourcePath $overlayVersionResource -WindresPath $windres
+Write-LazyncPascalResourceInclude -ResourcePath $clientVersionResource `
+    -OutputPath (Join-Path $generatedWindows "lazync_client_version_resource.inc")
+Write-LazyncPascalResourceInclude -ResourcePath $overlayVersionResource `
+    -OutputPath (Join-Path $generatedWindows "lazync_overlay_version_resource.inc")
+Write-LazyncBuildInfo -ReleaseInfo $releaseInfo `
+    -OutputPath (Join-Path $generatedRoot "BUILD-INFO") `
+    -Platform "windows-x64"
+
 New-Item -ItemType Directory -Force -Path $buildOverlay, $overlayUnits,
     $clientOutputDir | Out-Null
+$releaseOptions = @("-dNC_RELEASE_BUILD", "-Fi$generatedRoot",
+    "-Fi$generatedWindows")
 
 Invoke-Checked "powershell.exe" "-ExecutionPolicy" "Bypass" "-File" `
     "$root\scripts\generate_overlay_icons.ps1" "-OutputDir" $buildOverlay
 
-Invoke-Checked $fpc "-B" "-Fu$root\client\overlay" `
+Invoke-Checked $fpc "-B" "-O2" "-Xs" @releaseOptions `
+    "-Fu$root\client\overlay" `
     "-Fu$root\client\src" "-FU$overlayUnits" "-FE$buildOverlay" `
     "$root\client\overlay\lazync_overlay.lpr"
 
-Invoke-Checked $lazbuild "-B" "--no-write-project" `
-    "--opt=-o$clientOutputExe" "$root\client\lazync_client.lpi"
+# Name the Lazarus tree and compiler explicitly: a fresh build machine has
+# no Lazarus user configuration yet.
+$lazbuildArguments = @("-B", "--no-write-project",
+    "--lazarusdir=$LazarusDir", "--compiler=$fpc", "--opt=-O2",
+    "--opt=-Xs") + @($releaseOptions | ForEach-Object { "--opt=$_" }) +
+    @("--opt=-o$clientOutputExe", "$root\client\lazync_client.lpi")
+Invoke-Checked $lazbuild @lazbuildArguments
 
 Copy-OpenSslRuntime -SourceDirectory $openSslRuntimeDir `
     -DestinationDirectory $clientOutputDir
@@ -148,4 +188,8 @@ foreach ($name in @(
         -Destination $clientOutputDir -Force
 }
 
+Copy-Item -LiteralPath (Join-Path $generatedRoot "BUILD-INFO") `
+    -Destination $clientOutputDir -Force
+
 Write-Host "Windows client build completed: $clientOutputExe"
+Write-Host "Version: $($releaseInfo.Version) ($($releaseInfo.ShortCommit))"

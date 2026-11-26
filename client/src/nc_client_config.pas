@@ -10,6 +10,8 @@ uses
 const
     nc_max_client_bindings = 32;
 
+procedure nc_remove_client_startup_entry;
+
 type
     Tnc_client_account = class
     public
@@ -832,6 +834,39 @@ begin
     f_legacy_remember_password := false;
 end;
 
+procedure nc_remove_client_startup_entry;
+{$IFDEF WINDOWS}
+var
+    registry : TRegistry;
+begin
+    registry := TRegistry.Create;
+    try
+        registry.RootKey := HKEY_CURRENT_USER;
+
+        if registry.OpenKeyReadOnly(
+            'Software\Microsoft\Windows\CurrentVersion\Run') and
+            registry.ValueExists('Lazync') then
+        begin
+            registry.CloseKey;
+
+            if not registry.OpenKey(
+                'Software\Microsoft\Windows\CurrentVersion\Run', false) then
+            begin
+                raise Exception.Create(
+                    'Unable to open the Windows startup registry key.');
+            end;
+
+            registry.DeleteValue('Lazync');
+        end;
+    finally
+        registry.Free;
+    end;
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
 procedure Tnc_client_config.apply_startup_setting;
 {$IFDEF WINDOWS}
 var
@@ -839,6 +874,12 @@ var
     default_config_path : string;
     registry : TRegistry;
 begin
+    if not f_start_with_windows then
+    begin
+        nc_remove_client_startup_entry;
+        exit;
+    end;
+
     registry := TRegistry.Create;
     try
         registry.RootKey := HKEY_CURRENT_USER;
@@ -850,25 +891,18 @@ begin
                 'Unable to open the Windows startup registry key.');
         end;
 
-        if f_start_with_windows then
-        begin
-            command_line := '"' + ExpandFileName(ParamStr(0)) +
-                '" --minimized';
-            default_config_path := IncludeTrailingPathDelimiter(
-                GetAppConfigDir(false)) + 'lazync-client.ini';
+        command_line := '"' + ExpandFileName(ParamStr(0)) +
+            '" --minimized';
+        default_config_path := IncludeTrailingPathDelimiter(
+            GetAppConfigDir(false)) + 'lazync-client.ini';
 
-            if not SameFileName(f_config_path, default_config_path) then
-            begin
-                command_line := command_line + ' --config "' +
-                    f_config_path + '"';
-            end;
-
-            registry.WriteString('Lazync', command_line);
-        end
-        else if registry.ValueExists('Lazync') then
+        if not SameFileName(f_config_path, default_config_path) then
         begin
-            registry.DeleteValue('Lazync');
+            command_line := command_line + ' --config "' +
+                f_config_path + '"';
         end;
+
+        registry.WriteString('Lazync', command_line);
     finally
         registry.Free;
     end;

@@ -24,10 +24,29 @@ build/windows/client/register_shell_overlays.ps1
 build/windows/client/unregister_shell_overlays.ps1
 ```
 
-## Portable Package
+## Release Packages
 
-The current deliverable is a portable zip, not an installer. A tested Win64
-HTTPS package must contain:
+Install Inno Setup 6, then run:
+
+```powershell
+.\scripts\package_windows.ps1 -LazarusDir D:\lazarus
+```
+
+The command requires a clean Git worktree, runs the Windows build in an isolated
+release directory, verifies embedded EXE/DLL version
+metadata, copies the exact OpenSSL runtime and license, and produces:
+
+```text
+build/release/windows/lazync-client-VERSION-windows-x64-portable.zip
+build/release/windows/installer/lazync-client-VERSION-windows-x64-setup.exe
+build/release/windows/SHA256SUMS.txt
+```
+
+Use `-AllowDirty` only for local development artifacts. `-SkipBuild` reuses the
+existing isolated `build/release/windows/work/client` tree and is intended for
+packaging-script development, not release publication.
+
+Both packages contain:
 
 ```text
 lazync_client.exe
@@ -41,9 +60,13 @@ lazync-overlay-uploading.ico
 lazync-overlay-error.ico
 register_shell_overlays.ps1
 unregister_shell_overlays.ps1
-cacert.pem                 optional managed root bundle override
-README or release notes
+BUILD-INFO
+README.md
+README.CN.md
 LICENSE
+THIRD_PARTY-NOTICES.txt
+licenses/OpenSSL.txt
+licenses/Synapse.txt
 ```
 
 The build copies the two OpenSSL DLLs beside `lazync_client.exe`. They must come
@@ -140,3 +163,53 @@ The extension reads a bounded, read-only snapshot from a session-local shared
 memory mapping. It performs no network, JSON, configuration, or database work
 inside `explorer.exe`. Status is removed when the sync engine stops and expires
 after a crashed client stops updating its heartbeat.
+
+## Installer Lifecycle
+
+The Inno installer is a 64-bit, all-users installation because Explorer overlay
+handlers require protected machine-wide COM registration. Explorer integration
+is selected by default; a desktop shortcut is optional. The installer waits for
+the running client to complete an orderly shutdown before replacing files and
+does not terminate Explorer.
+
+Upgrade uses a stable `AppId` and preserves the user's application configuration,
+managed-folder binding, Windows Credential Manager device token, and local files.
+Uninstall removes the Windows startup entry, managed-root artwork, application
+files, and Explorer registration. It deliberately preserves account binding and
+credentials so reinstall is non-destructive; sign out and unlink before uninstall
+when the device credential should also be revoked.
+
+The client registers with the Windows Application Restart API for ordinary OS
+restart scenarios. The installer uses internal `--shutdown` and
+`--prepare-uninstall` maintenance commands and cancels an upgrade or uninstall
+if the active client cannot finish an orderly shutdown; these commands are not
+interactive user workflows.
+
+Explorer keeps the overlay DLL loaded until the user signs out, so files under
+`%ProgramFiles%\Lazync\ShellExtension` that are still in use are removed at
+the next restart. An uninstaller running in a different Windows session than
+the client, for example another administrator's Remote Desktop session, cannot
+ask that client to exit; the user should exit Lazync before uninstalling.
+
+## Code Signing
+
+Unsigned packages are allowed only as development artifacts and emit an explicit
+warning. A signed release supplies all three values:
+
+```powershell
+.\scripts\package_windows.ps1 `
+  -SignToolPath 'C:\Program Files (x86)\Windows Kits\10\bin\...\signtool.exe' `
+  -CertificateThumbprint 'CERTIFICATE_SHA1_THUMBPRINT' `
+  -TimestampUrl 'https://YOUR_RFC3161_TIMESTAMP_SERVER'
+```
+
+The client and Shell DLL are signed before packaging. The same command is passed
+to Inno Setup so both the installer and generated uninstaller are signed, then
+PowerShell verifies every resulting Authenticode signature. The signing key must
+come from a protected certificate store or hardware-backed provider; never place
+a PFX password in the repository or command history.
+
+Automatic updates remain outside the current milestone. Before a public beta,
+test clean install, same-version reinstall, upgrade, uninstall, Chinese/English
+UI, high DPI, Explorer restart/sign-out behavior, and certificate failure paths
+on clean Windows 10 and Windows 11 virtual machines.

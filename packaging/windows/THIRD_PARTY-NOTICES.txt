@@ -1,0 +1,23 @@
+Lazync Windows package third-party notices
+===========================================
+
+OpenSSL
+-------
+
+The package includes the OpenSSL 3 runtime libraries libssl-3-x64.dll and
+libcrypto-3-x64.dll. The exact OpenSSL license supplied with those binaries is
+installed under licenses\OpenSSL.txt.
+
+Ararat Synapse
+--------------
+
+The Lazync client includes code from the Ararat Synapse TCP/IP library by
+Lukas Gebauer and contributors. Synapse source files carry a BSD-style license.
+The vendored-source description is installed under licenses\Synapse.txt.
+
+Inno Setup
+----------
+
+The Windows installer is produced with Inno Setup. Inno Setup's own runtime
+notices are embedded by its compiler and remain subject to the Inno Setup
+license.

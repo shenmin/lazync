@@ -100,7 +100,7 @@ begin
     username := '';
     data := GetJSON(UTF8String(content));
     try
-        if data.JSONType <> jtObject then
+        if (not Assigned(data)) or (data.JSONType <> jtObject) then
         begin
             raise Exception.Create('Login response is not a JSON object.');
         end;
@@ -138,7 +138,7 @@ begin
     device_token := '';
     data := GetJSON(UTF8String(content));
     try
-        if data.JSONType <> jtObject then
+        if (not Assigned(data)) or (data.JSONType <> jtObject) then
         begin
             raise Exception.Create('Device response is not a JSON object.');
         end;
@@ -175,7 +175,7 @@ begin
     account_id := '';
     data := GetJSON(UTF8String(content));
     try
-        if data.JSONType <> jtObject then
+        if (not Assigned(data)) or (data.JSONType <> jtObject) then
         begin
             raise Exception.Create('Refresh response is not a JSON object.');
         end;

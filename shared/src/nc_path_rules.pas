@@ -28,13 +28,46 @@ function nc_normalize_relative_path(raw_path : string) : string;
 function nc_check_relative_path(raw_path : string; out normalized_path : string; out message : string) : Tnc_path_status;
 function nc_path_status_to_code(status : Tnc_path_status) : string;
 function nc_path_status_to_text(status : Tnc_path_status) : string;
+{ Case-insensitive comparison key for a path. Two paths with the same key are
+  the same file on Windows and on other case-insensitive file systems. Every
+  code point is mapped to upper case and back to lower case, which also
+  matches letters such as final and medial sigma. A path without non-ASCII
+  letters folds exactly like LowerCase. }
+function nc_path_case_key(relative_path : string) : string;
 
 implementation
 
 uses
+    Character,
     Classes,
     SysUtils,
     nc_error_codes;
+
+function nc_path_case_key(relative_path : string) : string;
+var
+    index : Integer;
+    needs_unicode : Boolean;
+begin
+    needs_unicode := false;
+
+    for index := 1 to Length(relative_path) do
+    begin
+        if Ord(relative_path[index]) >= $80 then
+        begin
+            needs_unicode := true;
+            break;
+        end;
+    end;
+
+    if not needs_unicode then
+    begin
+        result := LowerCase(relative_path);
+        exit;
+    end;
+
+    result := UTF8Encode(Character.ToLower(Character.ToUpper(
+        UTF8Decode(relative_path))));
+end;
 
 procedure nc_split_path(path : string; list : TStrings);
 var

@@ -16,6 +16,7 @@ library_path/
   files/
     ... current user-visible files ...
   .lazync/
+    storage.json
     instance.meta
     users.json
     index/
@@ -41,6 +42,13 @@ library_path/
 
 All directories must reside on one filesystem so rename-based commits remain
 atomic.
+
+`storage.json` records the explicit storage schema and the version/commit that
+first created it. A server refuses to open a library with a newer schema and
+also refuses an older schema that requires a migration it cannot perform. This
+check occurs after acquiring the library's exclusive process lock and before
+transaction recovery or requests. Back up this file with all other `.lazync`
+metadata; never edit or remove it to bypass compatibility checks.
 
 `instance.meta` contains the stable 32-hex `instance_id` used to recognize this
 library through different certificate-valid LAN and WAN URLs. It is part of
