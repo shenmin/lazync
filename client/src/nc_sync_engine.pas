@@ -13,6 +13,9 @@ uses
     nc_shell_status,
     nc_sync_state;
 
+const
+    nc_sync_retry_delay_ms = 30000;
+
 type
     Tnc_sync_engine = class;
 
@@ -97,6 +100,8 @@ type
         f_pending : TStringList;
         f_proxy_url : string;
         f_scan_interval_ms : Integer;
+        f_fallback_scan_interval_ms : Cardinal;
+        f_retry_delay_ms : Cardinal;
         f_scan_requested : LongInt;
         f_server_url : string;
         f_instance_id : string;
@@ -217,7 +222,9 @@ type
             shell_mapping_name : UnicodeString = '';
             instance_id : string = ''; account_id : string = '';
             binding_id : string = '';
-            certificate_pin_sha256 : string = '');
+            certificate_pin_sha256 : string = '';
+            retry_delay_ms : Cardinal = nc_sync_retry_delay_ms;
+            fallback_scan_interval_ms : Cardinal = 0);
         destructor destroy; override;
         function pop_event(out sync_event : Tnc_sync_event) : Boolean;
         procedure request_scan;
@@ -241,7 +248,6 @@ uses
 
 const
     nc_max_sync_file_bytes = Int64(2000000000000);
-    nc_sync_retry_delay_ms = 30000;
     nc_sync_conflict_retry_delay_ms = 300000;
     nc_sync_full_reconcile_interval_ms = 900000;
     nc_sync_reset_scan_interval_ms = 60000;
@@ -636,7 +642,8 @@ constructor Tnc_sync_engine.create(server_url : string; session_token : string;
     filters : TStrings; scan_interval_ms : Integer;
     shell_mapping_name : UnicodeString; instance_id : string;
     account_id : string; binding_id : string;
-    certificate_pin_sha256 : string);
+    certificate_pin_sha256 : string; retry_delay_ms : Cardinal;
+    fallback_scan_interval_ms : Cardinal);
 var
     state_name : string;
 begin
@@ -666,6 +673,12 @@ begin
     f_proxy_url := Trim(proxy_url);
     f_folder_path := ExpandFileName(Trim(folder_path));
     f_scan_interval_ms := scan_interval_ms;
+    f_retry_delay_ms := retry_delay_ms;
+    f_fallback_scan_interval_ms := fallback_scan_interval_ms;
+    if f_fallback_scan_interval_ms = 0 then
+    begin
+        f_fallback_scan_interval_ms := scan_interval_ms;
+    end;
     f_scan_requested := 0;
     f_started := false;
     f_last_full_scan := 0;
@@ -1780,7 +1793,7 @@ begin
                         result_item.status_code,
                         result_item.connection_failure);
                     register_failure(result_item.job.relative_path,
-                        signature, nc_sync_retry_delay_ms);
+                        signature, f_retry_delay_ms);
 
                     { Retry once the delay has passed instead of at the next
                       full scan. }
@@ -2812,7 +2825,7 @@ begin
         begin
             add_event(nc_sync_error, relative_path, err.Message);
             register_failure(relative_path, failure_signature,
-                nc_sync_retry_delay_ms);
+                f_retry_delay_ms);
         end;
     end;
 end;
@@ -2878,7 +2891,7 @@ begin
                 response.error_message, response.status_code,
                 response.connection_failure);
             register_failure(relative_path, 'local-directory',
-                nc_sync_retry_delay_ms);
+                f_retry_delay_ms);
         end;
 
         exit;
@@ -2924,7 +2937,7 @@ begin
         begin
             add_event(nc_sync_error, relative_path, err.Message);
             register_failure(relative_path, 'local-directory',
-                nc_sync_retry_delay_ms);
+                f_retry_delay_ms);
         end;
     end;
 end;
@@ -3172,7 +3185,7 @@ begin
                     add_event(nc_sync_error, relative_path,
                         err.Message);
                     register_failure(relative_path, signature,
-                        nc_sync_retry_delay_ms);
+                        f_retry_delay_ms);
                 end;
             end;
             remote_item.Free;
@@ -3188,7 +3201,7 @@ begin
                 response.error_message, response.status_code,
                 response.connection_failure);
             register_failure(relative_path, signature,
-                nc_sync_retry_delay_ms);
+                f_retry_delay_ms);
             continue;
         end;
 
@@ -3295,7 +3308,7 @@ begin
                 add_event(nc_sync_error, relative_path,
                     err.Message);
                 register_failure(relative_path, signature,
-                    nc_sync_retry_delay_ms);
+                    f_retry_delay_ms);
             end;
         end;
     end;
@@ -3842,7 +3855,7 @@ begin
 
             add_event(nc_sync_error, relative_path, err.Message, status_code);
             register_failure(relative_path, signature,
-                nc_sync_retry_delay_ms);
+                f_retry_delay_ms);
         end;
     end;
 end;
@@ -4664,7 +4677,7 @@ begin
 
                     {$IFNDEF WINDOWS}
                     if now_tick - f_last_full_scan >=
-                        QWord(f_scan_interval_ms) then
+                        f_fallback_scan_interval_ms then
                     begin
                         full_scan_requested := true;
                     end;

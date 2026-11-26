@@ -35,9 +35,10 @@ Windows client still refuses to send a password over such a connection.
   equal or older glibc baseline.
 - `systemd` for the default system installation, or Bash, `nohup`, and `setsid`
   for a directory-confined standalone installation.
-- OpenSSL 3 libraries when using built-in TLS. Free Pascal 3.2.2 resolves the
-  unversioned `libssl.so` and `libcrypto.so` loader names; on Debian/Ubuntu,
-  install `libssl-dev` as well as `openssl`/`libssl3` so those names exist.
+- Built-in HTTPS requires the OpenSSL 3 runtime libraries (`libssl.so.3` and
+  `libcrypto.so.3`). On Ubuntu 22.04, install `libssl3`. The server logs the
+  loaded version at startup and refuses to start HTTPS without it. You do not
+  need development symlinks or a change to the system library search order.
 - A certificate whose SAN matches the exact DNS name or IP address used by the
   client.
 

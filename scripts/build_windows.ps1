@@ -147,7 +147,7 @@ New-Item -ItemType Directory -Force -Path $buildOverlay, $overlayUnits,
 $releaseOptions = @("-dNC_RELEASE_BUILD", "-Fi$generatedRoot",
     "-Fi$generatedWindows")
 
-Invoke-Checked "powershell.exe" "-ExecutionPolicy" "Bypass" "-File" `
+Invoke-Checked "powershell.exe" "-NoLogo" "-NoProfile" "-NonInteractive" "-WindowStyle" "Hidden" "-ExecutionPolicy" "Bypass" "-File" `
     "$root\scripts\generate_overlay_icons.ps1" "-OutputDir" $buildOverlay
 
 Invoke-Checked $fpc "-B" "-O2" "-Xs" @releaseOptions `

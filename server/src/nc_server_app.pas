@@ -279,6 +279,9 @@ type
 implementation
 
 uses
+    {$IFDEF LINUX}
+    openssl,
+    {$ENDIF}
     fpjson,
     httpdefs,
     jsonparser,
@@ -4387,6 +4390,30 @@ begin
     end;
 end;
 
+{$IFDEF LINUX}
+function nc_server_tls_version : string;
+var
+    index : Integer;
+begin
+    { FPC 3.2.2 appends each entry to ".so" for both libssl and libcrypto. }
+    for index := Low(DLLVersions) to High(DLLVersions) do
+    begin
+        DLLVersions[index] := '.3';
+    end;
+
+    if not InitSSLInterface then
+    begin
+        raise Exception.Create('Built-in HTTPS requires libssl.so.3 and libcrypto.so.3.');
+    end;
+
+    result := OpenSSLGetVersion(0);
+    if Pos('OpenSSL 3.', result) <> 1 then
+    begin
+        raise Exception.Create('Built-in HTTPS requires OpenSSL 3; loaded: ' + result);
+    end;
+end;
+{$ENDIF}
+
 procedure Tnc_server_app.start(config_path : string;
     stop_query : Tnc_stop_query; ready_file : string);
 var
@@ -4405,6 +4432,12 @@ begin
     f_config := Tnc_server_config.create;
     f_config.load_from_file(config_path);
     f_logger := Tnc_logger.create(f_config.log_file);
+    {$IFDEF LINUX}
+    if f_config.use_https then
+    begin
+        f_logger.info('Built-in HTTPS runtime: ' + nc_server_tls_version);
+    end;
+    {$ENDIF}
     f_library := Tnc_file_library.create(f_config.library_path);
     f_library.default_version_count := f_config.default_version_count;
     f_library.initialize;

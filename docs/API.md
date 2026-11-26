@@ -61,7 +61,7 @@ No authentication is required. Example response:
 {
   "status": "ok",
   "app": "Lazync",
-  "version": "0.1.0-dev",
+  "version": "0.1.0-dev.20261126",
   "build_commit": "0123456789abcdef0123456789abcdef01234567",
   "build_dirty": false,
   "protocol_version": 1,
@@ -100,7 +100,7 @@ Successful response:
   "account_id": "fedcba9876543210fedcba9876543210",
   "username": "alice",
   "administrator": false,
-  "server_version": "0.1.0-dev",
+  "server_version": "0.1.0-dev.20261126",
   "protocol_version": 1
 }
 ```
@@ -135,7 +135,7 @@ Validates and refreshes the idle session and returns its account context:
 ```json
 {
   "ok": true,
-  "server_version": "0.1.0-dev",
+  "server_version": "0.1.0-dev.20261126",
   "protocol_version": 1,
   "https": true,
   "instance_id": "0123456789abcdef0123456789abcdef",

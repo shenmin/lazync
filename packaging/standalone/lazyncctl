@@ -120,7 +120,12 @@ start_server()
             return 0
         fi
 
-        if ! process_is_server "$pid"; then
+        # The child runs nohup and setsid before it executes the server, so
+        # its command line can still name them here; an identity check would
+        # report a starting server as failed and leave it running without a
+        # PID file. It is this shell's own child and is reaped on exit, so
+        # only its exit means a failed start.
+        if ! kill -0 "$pid" 2>/dev/null; then
             rm -f -- "$pid_file" "$ready_file"
             echo "Lazync server failed to remain running." >&2
             tail -n 40 "$stderr_log" >&2 || true

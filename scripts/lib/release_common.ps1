@@ -1,7 +1,13 @@
+# A pre-release VERSION such as 0.1.0-dev builds as 0.1.0-dev.YYYYMMDD with
+# the UTC build date, so development builds can be told apart; a release
+# version is used unchanged. The date comes from -BuildDate, then from
+# LAZYNC_BUILD_DATE (set by the packaging scripts so that one package keeps
+# one date), then from the current UTC date.
 function Get-LazyncReleaseInfo {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
-        [switch]$RequireClean
+        [switch]$RequireClean,
+        [string]$BuildDate = ""
     )
 
     $versionPath = Join-Path $Root "VERSION"
@@ -10,15 +16,45 @@ function Get-LazyncReleaseInfo {
         throw "Release version file is missing: $versionPath"
     }
 
-    $version = [System.IO.File]::ReadAllText($versionPath).Trim()
+    $baseVersion = [System.IO.File]::ReadAllText($versionPath).Trim()
     $versionPattern = `
         '^(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.' +
-        '(?<patch>0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?' +
-        '(?:\+[0-9A-Za-z.-]+)?$'
-    $match = [regex]::Match($version, $versionPattern)
+        '(?<patch>0|[1-9][0-9]*)(?:-(?<pre>[0-9A-Za-z.-]+))?' +
+        '(?:\+(?<meta>[0-9A-Za-z.-]+))?$'
+    $match = [regex]::Match($baseVersion, $versionPattern)
 
     if (!$match.Success) {
-        throw "VERSION is not a supported semantic version: $version"
+        throw "VERSION is not a supported semantic version: $baseVersion"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($BuildDate)) {
+        $BuildDate = $env:LAZYNC_BUILD_DATE
+    }
+
+    if ([string]::IsNullOrWhiteSpace($BuildDate)) {
+        $BuildDate = [DateTime]::UtcNow.ToString('yyyyMMdd',
+            [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    $parsedDate = [DateTime]::MinValue
+
+    if (($BuildDate -notmatch '^[0-9]{8}$') -or
+        !([DateTime]::TryParseExact($BuildDate, 'yyyyMMdd',
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::None, [ref]$parsedDate))) {
+        throw "The build date must be a valid YYYYMMDD date: $BuildDate"
+    }
+
+    $version = $baseVersion
+
+    if ($match.Groups['pre'].Success) {
+        $version = "{0}.{1}.{2}-{3}.{4}" -f $match.Groups['major'].Value,
+            $match.Groups['minor'].Value, $match.Groups['patch'].Value,
+            $match.Groups['pre'].Value, $BuildDate
+
+        if ($match.Groups['meta'].Success) {
+            $version += "+" + $match.Groups['meta'].Value
+        }
     }
 
     $gitCommand = Get-Command git -ErrorAction SilentlyContinue
@@ -80,6 +116,8 @@ function Get-LazyncReleaseInfo {
 
     return [pscustomobject]@{
         Version = $version
+        BaseVersion = $baseVersion
+        BuildDate = $BuildDate
         Major = [int]$match.Groups['major'].Value
         Minor = [int]$match.Groups['minor'].Value
         Patch = [int]$match.Groups['patch'].Value
@@ -214,6 +252,7 @@ function Write-LazyncBuildInfo {
 
     $content = @(
         "version=$($ReleaseInfo.Version)"
+        "build_date=$($ReleaseInfo.BuildDate)"
         "commit=$($ReleaseInfo.Commit)"
         "dirty=$($ReleaseInfo.Dirty.ToString().ToLowerInvariant())"
         "platform=$Platform"

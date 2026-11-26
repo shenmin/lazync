@@ -90,6 +90,17 @@ for command_name in sha256sum tar gzip ldd; do
         fail "$command_name is required."
 done
 
+server_bin="$root/build/linux/server/lazync_server"
+build_info="$root/build/linux/generated/BUILD-INFO"
+
+# A reused build keeps the date it was built with, so its version still
+# matches; a new build uses one date for the whole package.
+if [[ "$skip_build" == "1" && -f "$build_info" ]] &&
+    built_date="$(sed -n 's/^build_date=//p' "$build_info")" &&
+    [[ -n "$built_date" ]]; then
+    export LAZYNC_BUILD_DATE="$built_date"
+fi
+
 if [[ "$allow_dirty" == "1" ]]; then
     lazync_read_release_info 0
 else
@@ -97,11 +108,10 @@ else
 fi
 
 if [[ "$skip_build" == "0" ]]; then
-    bash "$root/scripts/build_linux.sh"
+    LAZYNC_BUILD_DATE="$LAZYNC_RELEASE_BUILD_DATE" \
+        bash "$root/scripts/build_linux.sh"
 fi
 
-server_bin="$root/build/linux/server/lazync_server"
-build_info="$root/build/linux/generated/BUILD-INFO"
 [[ -x "$server_bin" ]] || fail "Server binary is missing: $server_bin"
 [[ -f "$build_info" ]] || fail "Build metadata is missing: $build_info"
 if [[ "$LAZYNC_RELEASE_DIRTY" = "1" ]]; then
@@ -110,6 +120,7 @@ else
     expected_dirty="false"
 fi
 assert_build_info_value version "$LAZYNC_RELEASE_VERSION" "$build_info"
+assert_build_info_value build_date "$LAZYNC_RELEASE_BUILD_DATE" "$build_info"
 assert_build_info_value commit "$LAZYNC_RELEASE_COMMIT" "$build_info"
 assert_build_info_value dirty "$expected_dirty" "$build_info"
 assert_build_info_value platform "linux-x86_64" "$build_info"
@@ -155,7 +166,9 @@ install -m 0644 "$root/packaging/linux/README.md" "$package_root/README.md"
         xargs -0 sha256sum > SHA256SUMS
 )
 
-rm -f -- "$archive_path"
+# Dated pre-release versions give each build its own name, so remove the
+# archives of earlier builds instead of letting them accumulate beside it.
+rm -f -- "$release_root"/lazync-server-*-linux-x86_64.tar.gz
 tar -C "$work_root" -cf - "$package_name" | gzip -n > "$archive_path"
 archive_hash="$(sha256sum "$archive_path" | awk '{print $1}')"
 printf '%s  %s\n' "$archive_hash" "$(basename "$archive_path")" > \

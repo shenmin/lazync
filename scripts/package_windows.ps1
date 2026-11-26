@@ -158,6 +158,7 @@ function Assert-BuildInfoMatches {
 
     $expected = @{
         version = $ReleaseInfo.Version
+        build_date = $ReleaseInfo.BuildDate
         commit = $ReleaseInfo.Commit
         dirty = $ReleaseInfo.Dirty.ToString().ToLowerInvariant()
         platform = $Platform
@@ -191,8 +192,22 @@ function Invoke-AuthenticodeSign {
     }
 }
 
+# A reused build keeps the date it was built with, so its version still
+# matches; a new build uses one date for the whole package.
+$packageBuildDate = ""
+$existingBuildInfo = Join-Path $root "build\release\windows\work\client\BUILD-INFO"
+
+if ($SkipBuild -and (Test-Path -LiteralPath $existingBuildInfo -PathType Leaf)) {
+    $dateLine = @([System.IO.File]::ReadAllLines($existingBuildInfo) |
+        Where-Object { $_ -like 'build_date=*' })
+
+    if ($dateLine.Count -eq 1) {
+        $packageBuildDate = $dateLine[0].Substring('build_date='.Length)
+    }
+}
+
 $releaseInfo = Get-LazyncReleaseInfo -Root $root `
-    -RequireClean:(-not $AllowDirty)
+    -RequireClean:(-not $AllowDirty) -BuildDate $packageBuildDate
 $openSslRuntime = Resolve-OpenSslRuntimeDirectory `
     -PreferredPath $OpenSslBinDir
 $openSslLicense = Resolve-OpenSslLicense `
@@ -241,7 +256,15 @@ if (!$SkipBuild) {
         $buildParameters.RequireClean = $true
     }
 
-    & (Join-Path $PSScriptRoot "build_windows.ps1") @buildParameters
+    $previousBuildDate = $env:LAZYNC_BUILD_DATE
+    $env:LAZYNC_BUILD_DATE = $releaseInfo.BuildDate
+
+    try {
+        & (Join-Path $PSScriptRoot "build_windows.ps1") @buildParameters
+    }
+    finally {
+        $env:LAZYNC_BUILD_DATE = $previousBuildDate
+    }
 }
 
 Assert-ReleaseFile (Join-Path $clientBuild "lazync_client.exe")
@@ -309,9 +332,11 @@ Invoke-AuthenticodeSign -Path $overlayDll
 $portableName = "lazync-client-$($releaseInfo.Version)-windows-x64-portable.zip"
 $portablePath = Join-Path $releaseRoot $portableName
 
-if (Test-Path -LiteralPath $portablePath) {
-    Remove-Item -LiteralPath $portablePath -Force
-}
+# Dated pre-release versions give each build its own name, so remove the
+# packages of earlier builds instead of letting them accumulate beside it.
+Get-ChildItem -LiteralPath $releaseRoot -File `
+    -Filter "lazync-client-*-windows-x64-portable.zip" |
+    Remove-Item -Force
 
 Compress-Archive -Path (Join-Path $stageRoot "*") `
     -DestinationPath $portablePath -CompressionLevel Optimal
