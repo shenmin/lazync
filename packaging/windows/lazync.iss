@@ -82,7 +82,7 @@ Name: "{autodesktop}\Lazync"; Filename: "{app}\lazync_client.exe"; Tasks: deskto
 [Run]
 Filename: "{#PowerShellPath}"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell_overlays.ps1"" -SourceDirectory ""{app}"""; StatusMsg: "{cm:RegisteringExplorerIntegration}"; Flags: runhidden waituntilterminated; Tasks: explorerintegration
 Filename: "{#PowerShellPath}"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_shell_overlays.ps1"""; StatusMsg: "{cm:RemovingExplorerIntegration}"; Flags: runhidden waituntilterminated; Check: explorer_integration_not_selected
-Filename: "{app}\lazync_client.exe"; Description: "{cm:LaunchProgram,Lazync}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\lazync_client.exe"; Description: "{cm:LaunchProgram,Lazync}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not client_restarts
 
 [UninstallRun]
 Filename: "{#PowerShellPath}"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_shell_overlays.ps1"""; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveExplorerIntegration"
@@ -113,14 +113,47 @@ chinesesimplified.ClientUninstallFailed=无法为卸载准备 Lazync 客户端�
 chinesesimplified.ClientUninstallCode=Lazync 客户端的卸载准备返回错误代码 %1。请从托盘图标退出 Lazync 后重试。
 
 [Code]
+const
+    { The client's single-instance lock (nc_single_instance.pas). Elevated
+      administrators may open it, so Setup can see a running client. }
+    client_instance_mutex = 'Local\LazyncClient-v1-Mutex';
+
+var
+    client_stopped: Boolean;
+    client_started: Boolean;
+
 function explorer_integration_not_selected(): Boolean;
 begin
     Result := not WizardIsTaskSelected('explorerintegration');
 end;
 
+{ An upgrade that stopped the running client starts it again, so the
+  Finished page does not offer to launch it as well. }
+function client_restarts(): Boolean;
+begin
+    Result := client_stopped;
+end;
+
+{ Starts the installed client as the user who started Setup, in the
+  notification area as at Windows sign-in. }
+procedure start_client();
+var
+    client_path: String;
+    result_code: Integer;
+begin
+    client_path := ExpandConstant('{app}\lazync_client.exe');
+
+    if FileExists(client_path) and ExecAsOriginalUser(client_path,
+        '--minimized', '', SW_SHOWNORMAL, ewNoWait, result_code) then
+    begin
+        client_started := True;
+    end;
+end;
+
 function PrepareToInstall(var needs_restart: Boolean): String;
 var
     client_path: String;
+    client_running: Boolean;
     result_code: Integer;
 begin
     Result := '';
@@ -130,6 +163,10 @@ begin
     begin
         exit;
     end;
+
+    { --shutdown also succeeds when no client is running, so the instance
+      lock tells whether to start the client again after the upgrade. }
+    client_running := CheckForMutexes(client_instance_mutex);
 
     if not ExecAsOriginalUser(client_path, '--shutdown', '', SW_HIDE,
         ewWaitUntilTerminated, result_code) then
@@ -142,6 +179,27 @@ begin
     begin
         Result := FmtMessage(CustomMessage('ClientShutdownCode'), [IntToStr(
             result_code)]);
+        exit;
+    end;
+
+    client_stopped := client_running;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+    if (CurStep = ssPostInstall) and client_stopped then
+    begin
+        start_client();
+    end;
+end;
+
+{ A cancelled or failed upgrade leaves the previous version installed:
+  start it again rather than leave the user without a running client. }
+procedure DeinitializeSetup();
+begin
+    if client_stopped and not client_started then
+    begin
+        start_client();
     end;
 end;
 

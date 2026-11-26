@@ -172,6 +172,13 @@ is selected by default; a desktop shortcut is optional. The installer waits for
 the running client to complete an orderly shutdown before replacing files and
 does not terminate Explorer.
 
+To upgrade, run the new installer while the client is running. It asks the
+client to exit, replaces the files, and starts the new client again in the
+notification area, also in silent mode (`/SILENT`, `/VERYSILENT`). If the
+upgrade is cancelled or fails after the client exited, the installer starts the
+previous version again. A client that was not running is offered on the
+Finished page as before.
+
 Upgrade uses a stable `AppId` and preserves the user's application configuration,
 managed-folder binding, Windows Credential Manager device token, and local files.
 Uninstall removes the Windows startup entry, managed-root artwork, application
