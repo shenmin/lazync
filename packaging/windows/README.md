@@ -179,6 +179,11 @@ upgrade is cancelled or fails after the client exited, the installer starts the
 previous version again. A client that was not running is offered on the
 Finished page as before.
 
+Start the installer normally, not from an elevated prompt: it elevates itself
+and starts the client as the user who started it. Started elevated, it can only
+start an elevated client, which Explorer cannot reach for status icons. The
+next upgrade still stops such a client and starts the new one normally.
+
 Upgrade uses a stable `AppId` and preserves the user's application configuration,
 managed-folder binding, Windows Credential Manager device token, and local files.
 Uninstall removes the Windows startup entry, managed-root artwork, application

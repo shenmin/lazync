@@ -4,6 +4,9 @@ program lazync_client;
 {$codepage utf8}
 
 uses
+    {$IFDEF WINDOWS}
+    Windows,
+    {$ENDIF}
     SysUtils,
     Interfaces,
     Forms,
@@ -19,6 +22,32 @@ type
         nc_client_shutdown,
         nc_client_prepare_uninstall
     );
+
+{ The GUI build shows text written to StdErr in a message box, which would
+  block Setup while it waits for a maintenance command. Write the reason
+  only to a redirected standard error handle; Setup acts on the exit code. }
+procedure nc_report_maintenance_error(message_text : string);
+{$IFDEF WINDOWS}
+var
+    error_handle : THandle;
+    error_text : UTF8String;
+{$ENDIF}
+begin
+    {$IFDEF WINDOWS}
+    error_handle := GetStdHandle(STD_ERROR_HANDLE);
+
+    if (error_handle = 0) or (error_handle = INVALID_HANDLE_VALUE) then
+    begin
+        exit;
+    end;
+
+    error_text := UTF8String('Lazync client maintenance failed: ' +
+        message_text + LineEnding);
+    FileWrite(error_handle, PAnsiChar(error_text)^, Length(error_text));
+    {$ELSE}
+    WriteLn(StdErr, 'Lazync client maintenance failed: ', message_text);
+    {$ENDIF}
+end;
 
 procedure nc_read_arguments(out config_path : string;
     out start_minimized : Boolean; out command : Tnc_client_command);
@@ -158,8 +187,7 @@ begin
             end
             else
             begin
-                WriteLn(StdErr, 'Lazync client maintenance failed: ',
-                    err.Message);
+                nc_report_maintenance_error(err.Message);
             end;
 
             halt(2);

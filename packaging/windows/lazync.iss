@@ -168,11 +168,25 @@ begin
       lock tells whether to start the client again after the upgrade. }
     client_running := CheckForMutexes(client_instance_mutex);
 
-    if not ExecAsOriginalUser(client_path, '--shutdown', '', SW_HIDE,
+    { Administrators may signal the client's instance objects, so the
+      elevated request reaches the client whether it runs as the original
+      user or elevated (as when Setup was started from an elevated prompt),
+      which the original account cannot reach. The original account is the
+      fallback for a client whose objects carry the default security. }
+    if not Exec(client_path, '--shutdown', '', SW_HIDE,
         ewWaitUntilTerminated, result_code) then
     begin
-        Result := CustomMessage('ClientShutdownFailed');
-        exit;
+        result_code := -1;
+    end;
+
+    if result_code <> 0 then
+    begin
+        if not ExecAsOriginalUser(client_path, '--shutdown', '', SW_HIDE,
+            ewWaitUntilTerminated, result_code) then
+        begin
+            Result := CustomMessage('ClientShutdownFailed');
+            exit;
+        end;
     end;
 
     if result_code <> 0 then
