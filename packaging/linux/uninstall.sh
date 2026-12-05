@@ -9,6 +9,7 @@ purge_data=0
 purge_confirmation=""
 service_name="lazync-server.service"
 service_user="lazync"
+service_group="lazync"
 system_prefix="/opt/lazync"
 system_config_root="/etc/lazync"
 system_library_root="/srv/lazync"
@@ -129,6 +130,10 @@ uninstall_systemd()
 
         if getent passwd "$service_user" >/dev/null 2>&1; then
             userdel "$service_user" || true
+        fi
+
+        if getent group "$service_group" >/dev/null 2>&1; then
+            groupdel "$service_group" 2>/dev/null || true
         fi
     fi
 }

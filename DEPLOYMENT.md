@@ -30,7 +30,7 @@ Windows client still refuses to send a password over such a connection.
 
 ## Requirements
 
-- A Linux x86_64 host. CI release candidates are built on Ubuntu 22.04
+- A Linux x86_64 host. Release packages are built and tested on Ubuntu 22.04
   (glibc 2.35). An older NAS must use a package built and tested against an
   equal or older glibc baseline.
 - `systemd` for the default system installation, or Bash, `nohup`, and `setsid`

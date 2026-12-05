@@ -181,6 +181,11 @@ prepare_system_directories()
     install -d -o root -g root -m 0755 "$prefix" "$prefix/releases"
     install -d -o root -g "$service_group" -m 0750 \
         "$(dirname "$system_config")"
+    # Under umask 077, install -d on /srv/lazync/default would otherwise create
+    # the intermediate /srv/lazync parent as 0700 root:root, blocking the
+    # unprivileged service account from traversing into its library directory.
+    install -d -o "$service_user" -g "$service_group" -m 0750 \
+        "$(dirname "$system_library")"
     install -d -o "$service_user" -g "$service_group" -m 0700 \
         "$system_library" "$system_home"
     install -d -o "$service_user" -g "$service_group" -m 0750 \

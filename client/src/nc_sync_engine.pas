@@ -147,7 +147,7 @@ type
             is_dir : Boolean) : Boolean;
         function file_signature(size : Int64; modified : Int64) : string;
         function failure_is_waiting(relative_path : string;
-            signature : string) : Boolean;
+            signature : string; remote_hash : string = '') : Boolean;
         function failure_pending(relative_path : string) : Boolean;
         function fetch_remote_files(http_client : Tnc_http_client;
             read_roots : TStrings;
@@ -199,7 +199,7 @@ type
             http_client : Tnc_http_client; var state_changed : Boolean);
         procedure process_file(file_item : TObject);
         procedure register_failure(relative_path : string; signature : string;
-            retry_delay_ms : QWord);
+            retry_delay_ms : QWord; remote_hash : string = '');
         function remote_path_is_readable(relative_path : string;
             read_roots : TStrings) : Boolean;
         procedure remove_list_item(list : TStringList; index : Integer);
@@ -307,6 +307,8 @@ type
         { Consecutive failures of the same version; each doubles the delay
           up to the full reconciliation interval. }
         attempts : Integer;
+        { Local checks know only the local signature. Downloads know both versions. }
+        remote_hash : string;
         retry_at : QWord;
         signature : string;
     end;
@@ -1783,7 +1785,8 @@ begin
                         result_item.error_message,
                         result_item.status_code);
                     register_failure(result_item.job.relative_path,
-                        signature, nc_sync_conflict_retry_delay_ms);
+                        signature, nc_sync_conflict_retry_delay_ms,
+                        result_item.job.content_hash);
                 end
                 else
                 begin
@@ -1793,7 +1796,8 @@ begin
                         result_item.status_code,
                         result_item.connection_failure);
                     register_failure(result_item.job.relative_path,
-                        signature, f_retry_delay_ms);
+                        signature, f_retry_delay_ms,
+                        result_item.job.content_hash);
 
                     { Retry once the delay has passed instead of at the next
                       full scan. }
@@ -2207,7 +2211,7 @@ begin
 end;
 
 function Tnc_sync_engine.failure_is_waiting(relative_path : string;
-    signature : string) : Boolean;
+    signature : string; remote_hash : string) : Boolean;
 var
     failure_index : Integer;
     failure_item : Tnc_sync_failure_item;
@@ -2224,7 +2228,9 @@ begin
         f_failures.Objects[failure_index]);
 
     { An expired entry for the same version is kept: it counts attempts. }
-    if failure_item.signature = signature then
+    if (failure_item.signature = signature) and ((remote_hash = '') or
+        (failure_item.remote_hash = '') or
+        (failure_item.remote_hash = remote_hash)) then
     begin
         result := GetTickCount64 < failure_item.retry_at;
     end
@@ -2673,7 +2679,7 @@ begin
 end;
 
 procedure Tnc_sync_engine.register_failure(relative_path : string;
-    signature : string; retry_delay_ms : QWord);
+    signature : string; retry_delay_ms : QWord; remote_hash : string);
 var
     failure_item : Tnc_sync_failure_item;
     index : Integer;
@@ -2685,7 +2691,8 @@ begin
     begin
         failure_item := Tnc_sync_failure_item(f_failures.Objects[index]);
 
-        if failure_item.signature = signature then
+        if (failure_item.signature = signature) and
+            (failure_item.remote_hash = remote_hash) then
         begin
             Inc(failure_item.attempts);
         end
@@ -2721,6 +2728,7 @@ begin
     end;
 
     failure_item.signature := signature;
+    failure_item.remote_hash := remote_hash;
     failure_item.retry_at := GetTickCount64 + retry_delay_ms;
 end;
 
@@ -2979,7 +2987,7 @@ begin
     end;
 
     if failure_is_waiting(remote_item.relative_path,
-        failure_signature) then
+        failure_signature, remote_item.content_hash) then
     begin
         exit;
     end;
@@ -3816,6 +3824,8 @@ function Tnc_sync_engine.apply_remote_change_file(relative_path : string;
     action : string; http_client : Tnc_http_client) : Boolean;
 var
     failure_index : Integer;
+    failure_item : Tnc_sync_failure_item;
+    remote_hash : string;
     signature : string;
     status_code : Integer;
 begin
@@ -3842,11 +3852,14 @@ begin
             { Keep the signature of an earlier failure so the delay keeps
               growing. }
             failure_index := f_failures.IndexOf(relative_path);
+            remote_hash := '';
 
             if failure_index >= 0 then
             begin
-                signature := Tnc_sync_failure_item(
-                    f_failures.Objects[failure_index]).signature;
+                failure_item := Tnc_sync_failure_item(
+                    f_failures.Objects[failure_index]);
+                signature := failure_item.signature;
+                remote_hash := failure_item.remote_hash;
             end
             else
             begin
@@ -3855,7 +3868,7 @@ begin
 
             add_event(nc_sync_error, relative_path, err.Message, status_code);
             register_failure(relative_path, signature,
-                f_retry_delay_ms);
+                f_retry_delay_ms, remote_hash);
         end;
     end;
 end;

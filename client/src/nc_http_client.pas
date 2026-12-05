@@ -823,7 +823,23 @@ begin
                     http.Sock.SSL.SNIHost := host;
                 end;
 
-                method_succeeded := http.HTTPMethod(method, url);
+                try
+                    method_succeeded := http.HTTPMethod(method, url);
+                except
+                    on Tnc_http_response_limit_error do
+                    begin
+                        { A JSON error can exceed the last requested range.
+                          Keep its HTTP status; get_stream_range rolls back
+                          any error bytes already written. }
+                        if (range_start < 0) or (http.Headers.Count = 0) or
+                            (Copy(http.Headers[0], 1, 5) <> 'HTTP/') or
+                            (http.ResultCode < 400) or (http.ResultCode > 599) then
+                        begin
+                            raise;
+                        end;
+                        method_succeeded := true;
+                    end;
+                end;
 
                 if method_succeeded then
                 begin
