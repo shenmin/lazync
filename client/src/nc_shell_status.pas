@@ -35,9 +35,11 @@ type
         f_mapping_name : UnicodeString;
         f_root_path : string;
         f_snapshot_hash : QWord;
+        f_truncated : Boolean;
         {$ifdef windows}
         f_mapping : THandle;
         f_view : Pointer;
+        f_write_lock : TRTLCriticalSection;
         {$endif}
         procedure notify_item(file_path : string);
         procedure notify_root;
@@ -51,6 +53,8 @@ type
             status : Tnc_shell_file_status);
         procedure touch;
         property active : Boolean read f_active;
+        property entry_count : LongWord read f_entry_count;
+        property truncated : Boolean read f_truncated;
     end;
 
     Tnc_shell_status_reader = class
@@ -73,6 +77,7 @@ type
 
 const
     nc_shell_status_default_mapping = 'Local\LazyncShellStatus-v1';
+    nc_shell_status_max_entries = 131072;
 
 implementation
 
@@ -270,6 +275,7 @@ var
 begin
     inherited Create;
     f_root_path := ExpandFileName(root_path);
+    f_truncated := false;
 
     if mapping_name = '' then
     begin
@@ -281,6 +287,7 @@ begin
     end;
 
     {$ifdef windows}
+    InitCriticalSection(f_write_lock);
     f_mapping := CreateFileMappingW(INVALID_HANDLE_VALUE, nil, PAGE_READWRITE,
         0, nc_shell_mapping_size, PWideChar(f_mapping_name));
 
@@ -332,6 +339,8 @@ begin
         CloseHandle(f_mapping);
         f_mapping := 0;
     end;
+
+    DoneCriticalSection(f_write_lock);
     {$endif}
     inherited Destroy;
 end;
@@ -367,20 +376,29 @@ var
     header : Pnc_shell_map_header;
 {$endif}
 begin
+    f_truncated := false;
     {$ifdef windows}
     if not Assigned(f_view) then
     begin
         exit;
     end;
 
-    header := Pnc_shell_map_header(f_view);
-    had_entries := header^.entry_count > 0;
-    nc_begin_shell_write(header);
-    header^.entry_count := 0;
-    header^.heartbeat := 0;
-    nc_end_shell_write(header);
-    f_entry_count := 0;
-    f_snapshot_hash := 0;
+    had_entries := false;
+    EnterCriticalSection(f_write_lock);
+    try
+        header := Pnc_shell_map_header(f_view);
+        had_entries := header^.entry_count > 0;
+        nc_begin_shell_write(header);
+        FillChar(nc_shell_entry(f_view, 0)^,
+            PtrUInt(nc_shell_status_capacity) * SizeOf(Tnc_shell_map_entry), 0);
+        header^.entry_count := 0;
+        header^.heartbeat := 0;
+        nc_end_shell_write(header);
+        f_entry_count := 0;
+        f_snapshot_hash := 0;
+    finally
+        LeaveCriticalSection(f_write_lock);
+    end;
 
     if had_entries then
     begin
@@ -389,12 +407,79 @@ begin
     {$endif}
 end;
 
+procedure nc_select_shell_paths(const paths : Tnc_shell_status_paths;
+    out selected : Tnc_shell_status_paths; out was_truncated : Boolean);
+const
+    nc_priority_order : array[0..2] of Tnc_shell_file_status = (
+        nc_shell_status_error,
+        nc_shell_status_uploading,
+        nc_shell_status_synced
+    );
+var
+    count : Integer;
+    index : Integer;
+    priority_index : Integer;
+    priority_status : Tnc_shell_file_status;
+begin
+    selected := nil;
+    was_truncated := Length(paths) > nc_shell_status_max_entries;
+
+    if not was_truncated then
+    begin
+        SetLength(selected, Length(paths));
+        count := 0;
+
+        for index := 0 to Length(paths) - 1 do
+        begin
+            if paths[index].status <> nc_shell_status_none then
+            begin
+                selected[count] := paths[index];
+                Inc(count);
+            end;
+        end;
+
+        SetLength(selected, count);
+        exit;
+    end;
+
+    SetLength(selected, nc_shell_status_max_entries);
+    count := 0;
+
+    for priority_index := Low(nc_priority_order) to High(nc_priority_order) do
+    begin
+        priority_status := nc_priority_order[priority_index];
+
+        for index := 0 to Length(paths) - 1 do
+        begin
+            if count >= nc_shell_status_max_entries then
+            begin
+                break;
+            end;
+
+            if paths[index].status = priority_status then
+            begin
+                selected[count] := paths[index];
+                Inc(count);
+            end;
+        end;
+
+        if count >= nc_shell_status_max_entries then
+        begin
+            break;
+        end;
+    end;
+
+    SetLength(selected, count);
+end;
+
 procedure Tnc_shell_status_publisher.publish(
     const paths : Tnc_shell_status_paths);
 {$ifdef windows}
 var
+    actual_entries : LongWord;
     changed_count : Integer;
     changed_paths : array of Boolean;
+    do_notify_root : Boolean;
     entry : Pnc_shell_map_entry;
     hashed_paths : Tnc_shell_hashed_paths;
     header : Pnc_shell_map_header;
@@ -402,98 +487,126 @@ var
     index : Integer;
     new_path_count : Integer;
     old_entry_count : LongWord;
+    selected_paths : Tnc_shell_status_paths;
     slot_index : LongWord;
     snapshot_hash : QWord;
+    unchanged_snapshot : Boolean;
+    was_truncated : Boolean;
+{$else}
+var
+    selected_paths : Tnc_shell_status_paths;
+    was_truncated : Boolean;
 {$endif}
 begin
+    nc_select_shell_paths(paths, selected_paths, was_truncated);
+    f_truncated := was_truncated;
     {$ifdef windows}
     if not Assigned(f_view) then
     begin
         exit;
     end;
 
-    if Length(paths) > nc_shell_status_capacity div 2 then
-    begin
-        clear;
-        exit;
-    end;
+    SetLength(hashed_paths, Length(selected_paths));
 
-    SetLength(hashed_paths, Length(paths));
-
-    for index := 0 to Length(paths) - 1 do
+    for index := 0 to Length(selected_paths) - 1 do
     begin
-        nc_hash_shell_path(UTF8Decode(paths[index].file_path),
+        nc_hash_shell_path(UTF8Decode(selected_paths[index].file_path),
             hashed_paths[index].hash_one, hashed_paths[index].hash_two);
-        hashed_paths[index].status := paths[index].status;
+        hashed_paths[index].status := selected_paths[index].status;
     end;
 
     snapshot_hash := nc_hash_snapshot(hashed_paths);
+    unchanged_snapshot := false;
+    do_notify_root := false;
+    changed_paths := nil;
 
-    if (f_entry_count = LongWord(Length(paths))) and
-        (f_snapshot_hash = snapshot_hash) then
+    EnterCriticalSection(f_write_lock);
+    try
+        if (f_entry_count = LongWord(Length(selected_paths))) and
+            (f_snapshot_hash = snapshot_hash) then
+        begin
+            unchanged_snapshot := true;
+        end
+        else
+        begin
+            had_snapshot := f_entry_count > 0;
+            old_entry_count := f_entry_count;
+            changed_count := 0;
+            new_path_count := 0;
+
+            if had_snapshot then
+            begin
+                SetLength(changed_paths, Length(hashed_paths));
+
+                for index := 0 to Length(hashed_paths) - 1 do
+                begin
+                    if not nc_find_shell_entry(f_view,
+                        hashed_paths[index].hash_one,
+                        hashed_paths[index].hash_two, entry) then
+                    begin
+                        changed_paths[index] := true;
+                        Inc(changed_count);
+                        Inc(new_path_count);
+                    end
+                    else if entry^.status <> Ord(hashed_paths[index].status) then
+                    begin
+                        changed_paths[index] := true;
+                        Inc(changed_count);
+                    end;
+                end;
+            end;
+
+            header := Pnc_shell_map_header(f_view);
+            nc_begin_shell_write(header);
+            FillChar(nc_shell_entry(f_view, 0)^,
+                PtrUInt(nc_shell_status_capacity) * SizeOf(Tnc_shell_map_entry),
+                0);
+            actual_entries := 0;
+
+            for index := 0 to Length(hashed_paths) - 1 do
+            begin
+                slot_index := LongWord(hashed_paths[index].hash_one and
+                    (nc_shell_status_capacity - 1));
+                entry := nc_shell_entry(f_view, slot_index);
+
+                while (entry^.hash_one <> 0) and
+                    ((entry^.hash_one <> hashed_paths[index].hash_one) or
+                    (entry^.hash_two <> hashed_paths[index].hash_two)) do
+                begin
+                    slot_index := (slot_index + 1) and
+                        (nc_shell_status_capacity - 1);
+                    entry := nc_shell_entry(f_view, slot_index);
+                end;
+
+                if entry^.hash_one = 0 then
+                begin
+                    Inc(actual_entries);
+                end;
+
+                entry^.hash_one := hashed_paths[index].hash_one;
+                entry^.hash_two := hashed_paths[index].hash_two;
+                entry^.status := Ord(hashed_paths[index].status);
+            end;
+
+            header^.entry_count := actual_entries;
+            header^.heartbeat := LongInt(GetTickCount);
+            nc_end_shell_write(header);
+            f_entry_count := actual_entries;
+            f_snapshot_hash := snapshot_hash;
+            do_notify_root := (not had_snapshot) or (new_path_count > 0) or
+                (changed_count > 256) or (old_entry_count > f_entry_count);
+        end;
+    finally
+        LeaveCriticalSection(f_write_lock);
+    end;
+
+    if unchanged_snapshot then
     begin
         touch;
         exit;
     end;
 
-    had_snapshot := f_entry_count > 0;
-    old_entry_count := f_entry_count;
-    changed_count := 0;
-    new_path_count := 0;
-
-    if had_snapshot then
-    begin
-        SetLength(changed_paths, Length(hashed_paths));
-
-        for index := 0 to Length(hashed_paths) - 1 do
-        begin
-            if not nc_find_shell_entry(f_view,
-                hashed_paths[index].hash_one, hashed_paths[index].hash_two,
-                entry) then
-            begin
-                changed_paths[index] := true;
-                Inc(changed_count);
-                Inc(new_path_count);
-            end
-            else if entry^.status <> Ord(hashed_paths[index].status) then
-            begin
-                changed_paths[index] := true;
-                Inc(changed_count);
-            end;
-        end;
-    end;
-
-    header := Pnc_shell_map_header(f_view);
-    nc_begin_shell_write(header);
-    FillChar(nc_shell_entry(f_view, 0)^,
-        PtrUInt(nc_shell_status_capacity) * SizeOf(Tnc_shell_map_entry), 0);
-
-    for index := 0 to Length(hashed_paths) - 1 do
-    begin
-        slot_index := LongWord(hashed_paths[index].hash_one and
-            (nc_shell_status_capacity - 1));
-        entry := nc_shell_entry(f_view, slot_index);
-
-        while entry^.hash_one <> 0 do
-        begin
-            slot_index := (slot_index + 1) and
-                (nc_shell_status_capacity - 1);
-            entry := nc_shell_entry(f_view, slot_index);
-        end;
-
-        entry^.hash_one := hashed_paths[index].hash_one;
-        entry^.hash_two := hashed_paths[index].hash_two;
-        entry^.status := Ord(hashed_paths[index].status);
-    end;
-
-    header^.entry_count := Length(hashed_paths);
-    header^.heartbeat := LongInt(GetTickCount);
-    nc_end_shell_write(header);
-    f_entry_count := Length(hashed_paths);
-    f_snapshot_hash := snapshot_hash;
-
-    if (not had_snapshot) or (new_path_count > 0) or (changed_count > 256) or
-        (old_entry_count > f_entry_count) then
+    if do_notify_root then
     begin
         notify_root;
     end
@@ -503,10 +616,12 @@ begin
         begin
             if changed_paths[index] then
             begin
-                notify_item(paths[index].file_path);
+                notify_item(selected_paths[index].file_path);
             end;
         end;
     end;
+    {$else}
+    f_entry_count := Length(selected_paths);
     {$endif}
 end;
 
@@ -514,6 +629,7 @@ procedure Tnc_shell_status_publisher.set_status(file_path : string;
     status : Tnc_shell_file_status);
 {$ifdef windows}
 var
+    did_change : Boolean;
     entry : Pnc_shell_map_entry;
     hash_one : QWord;
     hash_two : QWord;
@@ -527,25 +643,59 @@ begin
     end;
 
     nc_hash_shell_path(UTF8Decode(file_path), hash_one, hash_two);
+    did_change := false;
+    EnterCriticalSection(f_write_lock);
+    try
+        header := Pnc_shell_map_header(f_view);
 
-    if not nc_find_shell_entry(f_view, hash_one, hash_two, entry) then
-    begin
-        exit;
+        if not nc_find_shell_entry(f_view, hash_one, hash_two, entry) then
+        begin
+            if status = nc_shell_status_none then
+            begin
+                exit;
+            end;
+
+            if (not Assigned(entry)) or
+                (header^.entry_count >= nc_shell_status_max_entries) then
+            begin
+                f_truncated := true;
+                InterlockedExchange(header^.heartbeat, LongInt(GetTickCount));
+                exit;
+            end;
+
+            nc_begin_shell_write(header);
+            entry^.hash_two := hash_two;
+            entry^.status := Ord(status);
+            entry^.reserved := 0;
+            entry^.hash_one := hash_one;
+            Inc(header^.entry_count);
+            header^.heartbeat := LongInt(GetTickCount);
+            nc_end_shell_write(header);
+            f_entry_count := header^.entry_count;
+            f_snapshot_hash := 0;
+            did_change := true;
+        end
+        else if entry^.status = Ord(status) then
+        begin
+            InterlockedExchange(header^.heartbeat, LongInt(GetTickCount));
+        end
+        else
+        begin
+            nc_begin_shell_write(header);
+            entry^.status := Ord(status);
+            header^.heartbeat := LongInt(GetTickCount);
+            nc_end_shell_write(header);
+            f_snapshot_hash := 0;
+            did_change := true;
+        end;
+    finally
+        LeaveCriticalSection(f_write_lock);
     end;
 
-    if entry^.status = Ord(status) then
+    if did_change then
     begin
-        touch;
-        exit;
+        notify_item(file_path);
     end;
-
-    header := Pnc_shell_map_header(f_view);
-    nc_begin_shell_write(header);
-    entry^.status := Ord(status);
-    header^.heartbeat := LongInt(GetTickCount);
-    nc_end_shell_write(header);
-    f_snapshot_hash := 0;
-    notify_item(file_path);
     {$endif}
 end;
 

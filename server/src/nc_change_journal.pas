@@ -20,6 +20,10 @@ type
         kind : Tnc_library_change_kind;
         relative_path : string;
         source_path : string;
+        has_file_metadata : Boolean;
+        file_size : Int64;
+        content_hash : string;
+        file_id : string;
     end;
 
     Tnc_change_events = array of Tnc_change_event;
@@ -34,12 +38,14 @@ type
         f_max_records : Integer;
         f_meta_path : string;
         f_next_sequence : Int64;
+        f_offset_count : Integer;
         f_offsets : array of Int64;
         f_recover_at : QWord;
         f_recover_delay_ms : Integer;
         f_retained_records : Integer;
         f_stream : TFileStream;
         f_temp_path : string;
+        procedure append_offset_unlocked(record_offset : Int64);
         procedure compact_log_unlocked;
         function current_cursor_unlocked : string;
         function event_at_unlocked(index : Integer) : Tnc_change_event;
@@ -51,7 +57,9 @@ type
         function parse_cursor_unlocked(cursor : string;
             out sequence : Int64) : Boolean;
         procedure record_change_unlocked(kind : Tnc_library_change_kind;
-            relative_path : string; source_path : string);
+            relative_path : string; source_path : string;
+            file_size : Int64; content_hash : string;
+            file_id : string);
     public
         { After a failed write the journal stays unhealthy for
           recover_delay_ms and then restarts under a new epoch. }
@@ -63,9 +71,13 @@ type
         destructor destroy; override;
         procedure initialize;
         procedure record_change(kind : Tnc_library_change_kind;
-            relative_path : string; source_path : string);
+            relative_path : string; source_path : string;
+            file_size : Int64 = -1; content_hash : string = '';
+            file_id : string = '');
         procedure library_changed(kind : Tnc_library_change_kind;
-            relative_path : string; source_path : string);
+            relative_path : string; source_path : string;
+            file_size : Int64; content_hash : string;
+            file_id : string);
         function get_events(cursor : string; limit : Integer;
             out events : Tnc_change_events; out next_cursor : string;
             out has_more : Boolean; out reset_required : Boolean) : Boolean;
@@ -80,7 +92,8 @@ uses
     SysUtils,
     nc_error_codes,
     nc_errors,
-    nc_file_ops;
+    nc_file_ops,
+    nc_hash;
 
 const
     nc_change_log_magic : RawByteString = 'LZCHG001';
@@ -119,9 +132,37 @@ begin
     f_epoch := '';
     f_first_sequence := 1;
     f_next_sequence := 1;
+    f_offset_count := 0;
     f_healthy := false;
     f_recover_at := 0;
     f_recover_delay_ms := recover_delay_ms;
+end;
+
+procedure Tnc_change_journal.append_offset_unlocked(record_offset : Int64);
+var
+    new_capacity : Integer;
+begin
+    if f_offset_count >= Length(f_offsets) then
+    begin
+        if Length(f_offsets) < 256 then
+        begin
+            new_capacity := 256;
+        end
+        else if Length(f_offsets) >= (MaxInt div 2) then
+        begin
+            raise EOutOfMemory.Create(
+                'Change journal offset table exceeded maximum capacity.');
+        end
+        else
+        begin
+            new_capacity := Length(f_offsets) shl 1;
+        end;
+
+        SetLength(f_offsets, new_capacity);
+    end;
+
+    f_offsets[f_offset_count] := record_offset;
+    Inc(f_offset_count);
 end;
 
 procedure Tnc_change_journal.compact_log_unlocked;
@@ -131,12 +172,12 @@ var
     temp_file_path : string;
     temp_stream : TFileStream;
 begin
-    if Length(f_offsets) <= f_max_records then
+    if f_offset_count <= f_max_records then
     begin
         exit;
     end;
 
-    first_retained_index := Length(f_offsets) - f_retained_records;
+    first_retained_index := f_offset_count - f_retained_records;
     bytes_to_copy := f_stream.Size - f_offsets[first_retained_index];
     temp_file_path := nc_join_path(f_temp_path,
         nc_make_unique_id + '.changes');
@@ -265,7 +306,7 @@ var
     sequence : Int64;
     source_length : LongWord;
 begin
-    SetLength(f_offsets, 0);
+    f_offset_count := 0;
     f_first_sequence := 1;
     f_next_sequence := 1;
     f_stream.Position := Length(nc_change_log_magic);
@@ -312,26 +353,25 @@ begin
                 'The change journal record is malformed.');
         end;
 
-        if Length(f_offsets) = 0 then
+        if f_offset_count = 0 then
         begin
             f_first_sequence := sequence;
         end
-        else if sequence <> f_first_sequence + Length(f_offsets) then
+        else if sequence <> f_first_sequence + f_offset_count then
         begin
             nc_raise_error(nc_error_storage_failure,
                 'The change journal sequence is not contiguous.');
         end;
 
-        SetLength(f_offsets, Length(f_offsets) + 1);
-        f_offsets[High(f_offsets)] := record_offset;
+        append_offset_unlocked(record_offset);
         f_stream.Position := record_offset + SizeOf(record_length) +
             record_length;
         last_good_offset := f_stream.Position;
     end;
 
-    if Length(f_offsets) > 0 then
+    if f_offset_count > 0 then
     begin
-        f_next_sequence := f_first_sequence + Length(f_offsets);
+        f_next_sequence := f_first_sequence + f_offset_count;
     end;
 
     f_stream.Position := f_stream.Size;
@@ -415,6 +455,7 @@ begin
                 'Unable to flush the restarted change journal.');
         end;
 
+        f_offset_count := 0;
         SetLength(f_offsets, 0);
         f_first_sequence := f_next_sequence;
         f_stream.Position := f_stream.Size;
@@ -425,10 +466,110 @@ begin
     end;
 end;
 
+function nc_valid_journal_file_id(const value : string) : Boolean;
+var
+    index : Integer;
+begin
+    result := Length(value) = 32;
+
+    if not result then
+    begin
+        exit;
+    end;
+
+    for index := 1 to Length(value) do
+    begin
+        if not (value[index] in ['0'..'9', 'a'..'f']) then
+        begin
+            result := false;
+            exit;
+        end;
+    end;
+end;
+
+function nc_encode_journal_source(const source_path : string;
+    file_size : Int64; const content_hash : string;
+    const file_id : string) : string;
+var
+    normalized_hash : string;
+    normalized_id : string;
+begin
+    normalized_hash := LowerCase(Trim(content_hash));
+    normalized_id := LowerCase(Trim(file_id));
+
+    if (file_size >= 0) and nc_is_sha256_hex(normalized_hash) and
+        nc_valid_journal_file_id(normalized_id) then
+    begin
+        result := source_path + #0 + IntToStr(file_size) + #9 +
+            normalized_hash + #9 + normalized_id;
+    end
+    else
+    begin
+        result := source_path;
+    end;
+end;
+
+procedure nc_decode_journal_source(const raw_source : string;
+    var event : Tnc_change_event);
+var
+    first_tab : Integer;
+    hash_part : string;
+    id_part : string;
+    meta_part : string;
+    null_pos : Integer;
+    parsed_size : Int64;
+    second_tab : Integer;
+    size_part : string;
+begin
+    event.has_file_metadata := false;
+    event.file_size := -1;
+    event.content_hash := '';
+    event.file_id := '';
+    null_pos := Pos(#0, raw_source);
+
+    if null_pos = 0 then
+    begin
+        event.source_path := raw_source;
+        exit;
+    end;
+
+    event.source_path := Copy(raw_source, 1, null_pos - 1);
+    meta_part := Copy(raw_source, null_pos + 1, MaxInt);
+    first_tab := Pos(#9, meta_part);
+
+    if first_tab <= 1 then
+    begin
+        exit;
+    end;
+
+    size_part := Copy(meta_part, 1, first_tab - 1);
+    Delete(meta_part, 1, first_tab);
+    second_tab := Pos(#9, meta_part);
+
+    if second_tab <= 1 then
+    begin
+        exit;
+    end;
+
+    hash_part := LowerCase(Copy(meta_part, 1, second_tab - 1));
+    id_part := LowerCase(Copy(meta_part, second_tab + 1, MaxInt));
+
+    if TryStrToInt64(size_part, parsed_size) and (parsed_size >= 0) and
+        nc_is_sha256_hex(hash_part) and nc_valid_journal_file_id(id_part) then
+    begin
+        event.has_file_metadata := true;
+        event.file_size := parsed_size;
+        event.content_hash := hash_part;
+        event.file_id := id_part;
+    end;
+end;
+
 procedure Tnc_change_journal.record_change_unlocked(
     kind : Tnc_library_change_kind; relative_path : string;
-    source_path : string);
+    source_path : string; file_size : Int64; content_hash : string;
+    file_id : string);
 var
+    encoded_source : string;
     event_kind : Byte;
     path_length : LongWord;
     record_length : LongWord;
@@ -444,13 +585,16 @@ begin
         end;
     end;
 
+    encoded_source := nc_encode_journal_source(source_path, file_size,
+        content_hash, file_id);
     path_length := Length(relative_path);
-    source_length := Length(source_path);
+    source_length := Length(encoded_source);
     record_length := SizeOf(sequence) + SizeOf(event_kind) +
         SizeOf(path_length) + SizeOf(source_length) + path_length +
         source_length;
 
-    if (path_length = 0) or (record_length > nc_change_max_record_bytes) then
+    if (path_length = 0) or (Pos(#0, source_path) > 0) or
+        (record_length > nc_change_max_record_bytes) then
     begin
         mark_unhealthy_unlocked;
         exit;
@@ -471,7 +615,7 @@ begin
 
         if source_length > 0 then
         begin
-            f_stream.WriteBuffer(Pointer(source_path)^, source_length);
+            f_stream.WriteBuffer(Pointer(encoded_source)^, source_length);
         end;
 
         if not FileFlush(f_stream.Handle) then
@@ -491,24 +635,25 @@ begin
         exit;
     end;
 
-    if Length(f_offsets) = 0 then
+    if f_offset_count = 0 then
     begin
         f_first_sequence := sequence;
     end;
 
-    SetLength(f_offsets, Length(f_offsets) + 1);
-    f_offsets[High(f_offsets)] := record_offset;
+    append_offset_unlocked(record_offset);
     Inc(f_next_sequence);
     compact_log_unlocked;
 end;
 
 procedure Tnc_change_journal.record_change(kind : Tnc_library_change_kind;
-    relative_path : string; source_path : string);
+    relative_path : string; source_path : string; file_size : Int64;
+    content_hash : string; file_id : string);
 begin
     f_lock.Acquire;
     try
         try
-            record_change_unlocked(kind, relative_path, source_path);
+            record_change_unlocked(kind, relative_path, source_path,
+                file_size, content_hash, file_id);
         except
             mark_unhealthy_unlocked;
         end;
@@ -519,9 +664,11 @@ end;
 
 procedure Tnc_change_journal.library_changed(
     kind : Tnc_library_change_kind; relative_path : string;
-    source_path : string);
+    source_path : string; file_size : Int64; content_hash : string;
+    file_id : string);
 begin
-    record_change(kind, relative_path, source_path);
+    record_change(kind, relative_path, source_path, file_size, content_hash,
+        file_id);
 end;
 
 function Tnc_change_journal.parse_cursor_unlocked(cursor : string;
@@ -550,6 +697,7 @@ function Tnc_change_journal.event_at_unlocked(
 var
     event_kind : Byte;
     path_length : LongWord;
+    raw_source : string;
     record_length : LongWord;
     source_length : LongWord;
 begin
@@ -557,8 +705,12 @@ begin
     result.kind := nc_library_file_upsert;
     result.relative_path := '';
     result.source_path := '';
+    result.has_file_metadata := false;
+    result.file_size := -1;
+    result.content_hash := '';
+    result.file_id := '';
 
-    if (index < 0) or (index >= Length(f_offsets)) then
+    if (index < 0) or (index >= f_offset_count) then
     begin
         nc_raise_error(nc_error_storage_failure,
             'The change journal index is out of range.');
@@ -573,13 +725,14 @@ begin
     result.kind := Tnc_library_change_kind(event_kind);
     SetLength(result.relative_path, path_length);
     nc_read_buffer(f_stream, Pointer(result.relative_path)^, path_length);
-    SetLength(result.source_path, source_length);
+    SetLength(raw_source, source_length);
 
     if source_length > 0 then
     begin
-        nc_read_buffer(f_stream, Pointer(result.source_path)^,
-            source_length);
+        nc_read_buffer(f_stream, Pointer(raw_source)^, source_length);
     end;
+
+    nc_decode_journal_source(raw_source, result);
 end;
 
 function Tnc_change_journal.get_events(cursor : string; limit : Integer;
@@ -626,7 +779,7 @@ begin
             start_index := 0;
         end;
 
-        available_count := Length(f_offsets) - start_index;
+        available_count := f_offset_count - start_index;
 
         if available_count < 0 then
         begin
@@ -653,7 +806,7 @@ begin
                 IntToStr(events[High(events)].sequence);
         end;
 
-        has_more := start_index + event_count < Length(f_offsets);
+        has_more := start_index + event_count < f_offset_count;
         result := true;
     finally
         f_lock.Release;

@@ -32,25 +32,31 @@ library, preserves version history, and synchronizes a bound Windows folder in
 the background. It is intended for operators who want to control both their
 storage and synchronization service.
 
-> **Project status: alpha.** The current release provides a usable automatic
-> upload and remote create/update/delete download baseline. Review the
-> [known limitations](#known-limitations) before using Lazync as the only copy
-> of important data.
+> **Project status: alpha.** The current release provides bidirectional file and
+> folder create/update/delete synchronization with Web Trash recovery. Review
+> the [known limitations](#known-limitations) before using Lazync as the only
+> copy of important data.
 
 ## Highlights
 
 ### Self-Hosted Server
 
-- Ordinary-file storage with immutable file identities and historical versions.
-- Resumable 8 MiB chunk uploads and conditional byte-range downloads.
-- Incremental change journal with persistent cursors and full-reconciliation
-  fallback when a cursor expires.
+- Ordinary-file storage with immutable file identities, historical versions,
+  two-level hex-sharded metadata (Storage Schema v2 with automatic v1-to-v2
+  startup migration), and a persistent sharded SHA-256 hash cache.
+- Resumable 8 MiB chunk uploads, conditional byte-range downloads, HTTP/1.1
+  Keep-Alive connection reuse, and configurable idle upload-session cleanup
+  (`upload_session_retention_days`, `/api/v1/uploads/maintenance`; Web Trash is
+  never auto-purged).
+- Indexed incremental change journal with persistent cursors and
+  full-reconciliation fallback when a cursor expires.
 - Atomic replacement, recovery records for interrupted operations, and a
   single-writer library lock.
 - User accounts, revocable device credentials, expiring sessions, login rate
   limiting, and per-directory read-only or read/write grants.
-- Bilingual Web file manager with upload, download, folder creation, deletion,
-  version history, restore, and administrator-managed users.
+- Bilingual Web file manager with upload, download, folder creation, conditional
+  deletion to Web Trash, identity-preserving trash restore, version history,
+  version restore, and administrator-managed users.
 - Built-in HTTPS or deployment behind a TLS reverse proxy.
 
 ### Windows Client
@@ -62,11 +68,21 @@ storage and synchronization service.
   missed events, offline changes, and watcher overflow.
 - Separate FIFO upload and download workers: one transfer in each direction may
   run concurrently.
-- Persistent resumable transfer state, SHA-256 verification, ETag concurrency
-  protection, and atomic installation of downloaded files.
+- Persistent binary sync baseline and explicit work queue, pooled HTTP/1.1
+  Keep-Alive TLS connections, SHA-256 verification, ETag concurrency protection,
+  and atomic installation of downloaded files.
+- Split **Activity** view pairing a live **Work Queue** (byte/percent progress
+  plus **Retry now**, **Cancel**, and **Ignore** controls that persist across
+  restarts until a file version changes) with an event log.
+- Guarded local and remote deletion propagation: local deletions wait ~3 seconds
+  for safe-save replacements, verify the managed-root binding marker, pause for
+  confirmation on large batches (> 1,000 files or > 20% of baseline), move
+  unchanged server files to Web Trash via conditional `If-Match` `DELETE`, and
+  re-download newer server revisions on `412`.
 - Empty-directory synchronization and file, directory, glob, and extension
   filters.
-- Optional Explorer status overlays and a Lazync icon on the managed root.
+- Optional Explorer status overlays (bounded to 131,072 entries, prioritizing
+  errors and active transfers) and a Lazync icon on the managed root.
 - Device tokens stored in Windows Credential Manager; passwords and tokens are
   not written to the client INI file.
 - Automatic use of Windows trusted roots. Untrusted private certificates require
@@ -166,25 +182,27 @@ Read [SECURITY.md](SECURITY.md) before an Internet-facing deployment.
 
 The following are not implemented yet:
 
-- propagation of local deletion and local rename operations;
+- pairing of local file/folder rename and move operations;
 - automatic conflict-copy creation and complete offline multi-device conflict
   resolution;
 - multiple active accounts or managed folders in the desktop UI;
 - binary delta transfer and automatic updates.
 
-Local deletions and renames are not sent to the server yet, and the client
-currently undoes them:
+Current deletion and rename behavior:
 
-- a file deleted locally is downloaded again within seconds;
-- a folder deleted locally is restored at the latest by the next full check
-  (every 15 minutes, and at every start);
-- a local rename uploads the new name as a new file and downloads the old name
-  again, so both names then exist locally and on the server.
-
-To delete or rename synchronized items, use the Web file manager; the client
-then applies the change locally. Moving or renaming a file is safe in that a
-copy is kept under both names, but delete the unwanted copy through the Web
-page.
+- Against a protocol-v2 server (`conditional_file_delete` and `trash_restore`),
+  local file and folder deletions propagate to the server after safety
+  guardrails pass; deleted server files move to Web Trash (`/web/trash`) where
+  they can be restored with their historical versions intact. Against an older
+  protocol-v1 server without those capabilities, local deletions are not sent
+  and missing items are re-downloaded instead.
+- Local rename/move pairing is not implemented yet: renaming or moving a file
+  locally uploads the new name as a new file and moves the old name to Web Trash
+  (or re-downloads the old name against a protocol-v1 server, leaving both
+  copies). Use the Web file manager when moving or renaming if you want the live
+  path to retain its existing identity directly.
+- Case-only local renames keep synchronizing to the existing server path
+  spelling without propagating a rename or deletion.
 
 Changed files are transferred in full, although interrupted uploads and
 downloads resume. The desktop protocol allows a single file up to 2 TB and a

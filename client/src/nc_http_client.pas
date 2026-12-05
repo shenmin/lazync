@@ -18,6 +18,7 @@ type
         etag : string;
         content_range : string;
         content_length : Int64;
+        reused_connection : Boolean;
         certificate_sha256 : string;
         certificate_subject : string;
         certificate_issuer : string;
@@ -29,9 +30,13 @@ type
         f_session_token : string;
         f_ca_file : string;
         f_certificate_pin_sha256 : string;
+        f_connect_count : Integer;
+        f_connection_key : string;
+        f_http : TObject;
         f_max_response_bytes : Int64;
         f_proxy_url : string;
         f_user_agent : string;
+        function ensure_http_session(connection_key : string) : TObject;
         function execute_request(method : string; url : string;
             input_stream : TStream; expected_current_hash : string;
             timeout_ms : Integer; contains_credentials : Boolean = false;
@@ -43,7 +48,11 @@ type
         procedure apply_socket_timeouts(sender : TObject);
     public
         constructor create;
+        destructor destroy; override;
+        procedure close_connection;
         function get_text(url : string; timeout_ms : Integer) : Tnc_http_result;
+        function delete_text(url : string; expected_current_hash : string;
+            timeout_ms : Integer) : Tnc_http_result;
         function probe_certificate(url : string;
             timeout_ms : Integer) : Tnc_http_result;
         function get_stream(url : string; output_stream : TStream;
@@ -74,6 +83,7 @@ type
             write f_max_response_bytes;
         property proxy_url : string read f_proxy_url write f_proxy_url;
         property user_agent : string read f_user_agent write f_user_agent;
+        property connect_count : Integer read f_connect_count;
     end;
 
 function nc_url_allows_credentials(url : string) : Boolean;
@@ -87,6 +97,7 @@ uses
     SysUtils,
     blcksock,
     synautil,
+    synsock,
     httpsend,
     nc_hash,
     nc_system_trust,
@@ -105,14 +116,17 @@ type
 
     Tnc_limited_memory_stream = class(TMemoryStream)
     private
+        f_http : THTTPSend;
         f_max_size : Int64;
     public
         constructor create(max_size : Int64);
         function Write(const buffer; count : LongInt) : LongInt; override;
+        property http : THTTPSend read f_http write f_http;
     end;
 
     Tnc_limited_output_stream = class(TStream)
     private
+        f_http : THTTPSend;
         f_max_size : Int64;
         f_stream : TStream;
         f_written : Int64;
@@ -120,11 +134,19 @@ type
         function GetSize : Int64; override;
     public
         constructor create(stream : TStream; max_size : Int64);
+        procedure reset_written;
         function Read(var buffer; count : LongInt) : LongInt; override;
         function Seek(const offset : Int64;
             origin : TSeekOrigin) : Int64; override;
         function Write(const buffer; count : LongInt) : LongInt; override;
+        property http : THTTPSend read f_http write f_http;
     end;
+
+function nc_http_status_line_received(http : THTTPSend) : Boolean;
+begin
+    result := Assigned(http) and (http.Headers.Count > 0) and
+        (Copy(UpperCase(http.Headers[0]), 1, 5) = 'HTTP/');
+end;
 
 procedure nc_reset_http_result(out value : Tnc_http_result);
 begin
@@ -137,6 +159,7 @@ begin
     value.etag := '';
     value.content_range := '';
     value.content_length := -1;
+    value.reused_connection := false;
     value.certificate_sha256 := '';
     value.certificate_subject := '';
     value.certificate_issuer := '';
@@ -200,11 +223,18 @@ end;
 constructor Tnc_limited_memory_stream.create(max_size : Int64);
 begin
     inherited Create;
+    f_http := nil;
     f_max_size := max_size;
 end;
 
 function Tnc_limited_memory_stream.Write(const buffer; count : LongInt) : LongInt;
 begin
+    if Assigned(f_http) and (not nc_http_status_line_received(f_http)) then
+    begin
+        result := count;
+        exit;
+    end;
+
     if (count < 0) or (count > f_max_size) or
         (Position > f_max_size - count) then
     begin
@@ -219,8 +249,14 @@ constructor Tnc_limited_output_stream.create(stream : TStream;
     max_size : Int64);
 begin
     inherited Create;
+    f_http := nil;
     f_stream := stream;
     f_max_size := max_size;
+    f_written := 0;
+end;
+
+procedure Tnc_limited_output_stream.reset_written;
+begin
     f_written := 0;
 end;
 
@@ -244,6 +280,12 @@ end;
 function Tnc_limited_output_stream.Write(const buffer;
     count : LongInt) : LongInt;
 begin
+    if Assigned(f_http) and (not nc_http_status_line_received(f_http)) then
+    begin
+        result := count;
+        exit;
+    end;
+
     if (count < 0) or (count > f_max_size) or
         (f_written > f_max_size - count) then
     begin
@@ -417,9 +459,59 @@ begin
     f_session_token := '';
     f_ca_file := '';
     f_certificate_pin_sha256 := '';
+    f_connect_count := 0;
+    f_connection_key := '';
+    f_http := nil;
     f_max_response_bytes := nc_max_http_text_response_bytes;
     f_proxy_url := '';
     f_user_agent := 'Lazync Client';
+end;
+
+destructor Tnc_http_client.destroy;
+begin
+    close_connection;
+    f_session_token := '';
+    inherited Destroy;
+end;
+
+procedure Tnc_http_client.close_connection;
+var
+    http : THTTPSend;
+begin
+    if Assigned(f_http) then
+    begin
+        http := THTTPSend(f_http);
+        f_http := nil;
+        http.InputStream := nil;
+        http.OutputStream := nil;
+        http.Free;
+    end;
+
+    f_connection_key := '';
+end;
+
+function Tnc_http_client.ensure_http_session(
+    connection_key : string) : TObject;
+var
+    http : THTTPSend;
+begin
+    if Assigned(f_http) and (f_connection_key <> connection_key) then
+    begin
+        close_connection;
+    end;
+
+    if not Assigned(f_http) then
+    begin
+        http := THTTPSend.Create;
+        http.Protocol := '1.1';
+        http.KeepAlive := true;
+        http.Status100 := false;
+        http.Sock.OnAfterConnect := @apply_socket_timeouts;
+        f_http := http;
+        f_connection_key := connection_key;
+    end;
+
+    result := f_http;
 end;
 
 function Tnc_http_client.find_ca_file : string;
@@ -484,8 +576,16 @@ function Tnc_http_client.execute_request(method : string; url : string;
     range_start : Int64; expected_response_hash : string;
     range_length : Int64) : Tnc_http_result;
 var
+    attempt : Integer;
+    attempt_timed_out : Boolean;
     ca_path : string;
+    connection_header : string;
+    connection_key : string;
+    connects_before : Integer;
+    had_open_socket : Boolean;
     host : string;
+    input_start_pos : Int64;
+    must_close_after : Boolean;
     parameter : string;
     password : string;
     path : string;
@@ -502,6 +602,10 @@ var
     http_output : TStream;
     limited_response : Tnc_limited_output_stream;
     memory_response : Tnc_limited_memory_stream;
+    response_framed : Boolean;
+    response_has_body : Boolean;
+    status_line_received : Boolean;
+    transfer_encoding : string;
     uri : string;
     user : string;
     http : THTTPSend;
@@ -529,7 +633,8 @@ begin
     f_certificate_pin_sha256 := LowerCase(Trim(
         f_certificate_pin_sha256));
 
-    if (method <> 'GET') and (method <> 'PUT') and (method <> 'POST') then
+    if (method <> 'GET') and (method <> 'PUT') and (method <> 'POST') and
+        (method <> 'DELETE') then
     begin
         result.error_code := 'invalid_method';
         result.error_message := 'Unsupported HTTP method.';
@@ -566,7 +671,8 @@ begin
 
     if (((method = 'PUT') or (method = 'POST')) and
         (not Assigned(input_stream))) or
-        ((method = 'GET') and Assigned(input_stream)) then
+        (((method = 'GET') or (method = 'DELETE')) and
+        Assigned(input_stream)) then
     begin
         result.error_code := 'invalid_request_body';
         result.error_message := 'HTTP request body does not match the method.';
@@ -713,6 +819,12 @@ begin
 
     memory_response := nil;
     limited_response := nil;
+    input_start_pos := 0;
+
+    if Assigned(input_stream) then
+    begin
+        input_start_pos := input_stream.Position;
+    end;
 
     if Assigned(response_target) then
     begin
@@ -727,10 +839,23 @@ begin
         http_output := memory_response;
     end;
 
+    connection_key := protocol + '|' + LowerCase(host) + ':' + port + '|' +
+        LowerCase(proxy_host) + ':' + proxy_port + '|' + ca_path + '|' +
+        f_certificate_pin_sha256;
+
     try
         try
-            http := THTTPSend.Create;
-            try
+            for attempt := 0 to 1 do
+            begin
+                nc_reset_http_result(result);
+                http := THTTPSend(ensure_http_session(connection_key));
+                http.InputStream := nil;
+                http.OutputStream := nil;
+                http.Clear;
+                http.Cookies.Clear;
+                http.Protocol := '1.1';
+                http.KeepAlive := true;
+                http.Status100 := false;
                 http.Timeout := timeout_ms;
                 http.Sock.ConnectionTimeout := nc_http_connect_timeout_ms;
 
@@ -742,14 +867,34 @@ begin
                 { Also bound blocking TLS reads and writes, which a select
                   on the socket alone cannot interrupt. Synapse drops socket
                   options set before the socket exists, so they are applied
-                  after each connect. }
+                  after each connect and refreshed when reusing a socket. }
                 http.Sock.Tag := timeout_ms;
                 http.Sock.OnAfterConnect := @apply_socket_timeouts;
+                had_open_socket := http.Sock.Socket <> INVALID_SOCKET;
+
+                if had_open_socket then
+                begin
+                    http.Sock.SetTimeout(timeout_ms);
+                end;
+
+                if Assigned(memory_response) then
+                begin
+                    memory_response.Clear;
+                    memory_response.http := http;
+                end;
+
+                if Assigned(limited_response) then
+                begin
+                    limited_response.reset_written;
+                    limited_response.http := http;
+                end;
+
                 http.UserAgent := f_user_agent;
                 http.OutputStream := http_output;
 
                 if Assigned(input_stream) then
                 begin
+                    input_stream.Position := input_start_pos;
                     http.InputStream := input_stream;
 
                     if method = 'POST' then
@@ -772,6 +917,12 @@ begin
                         http.Headers.Add('If-Match: "' +
                             expected_current_hash + '"');
                     end;
+                end;
+
+                if (method = 'DELETE') and (expected_current_hash <> '') then
+                begin
+                    http.Headers.Add('If-Match: "' +
+                        expected_current_hash + '"');
                 end;
 
                 if range_start >= 0 then
@@ -797,13 +948,19 @@ begin
 
                 if f_session_token <> '' then
                 begin
-                    http.Headers.Add('Authorization: Bearer ' + f_session_token);
+                    http.Headers.Add('Authorization: Bearer ' +
+                        f_session_token);
                 end;
 
                 if (Trim(f_proxy_url) <> '') then
                 begin
                     http.ProxyHost := proxy_host;
                     http.ProxyPort := proxy_port;
+                end
+                else
+                begin
+                    http.ProxyHost := '';
+                    http.ProxyPort := '8080';
                 end;
 
                 if (protocol = 'https') then
@@ -811,17 +968,22 @@ begin
                     if f_certificate_pin_sha256 <> '' then
                     begin
                         http.Sock.SSL.VerifyCert := false;
+                        http.Sock.SSL.CertCAFile := '';
                         http.Sock.SSL.PinnedCertificateSha256 :=
                             f_certificate_pin_sha256;
                     end
                     else
                     begin
                         http.Sock.SSL.VerifyCert := true;
+                        http.Sock.SSL.PinnedCertificateSha256 := '';
                         http.Sock.SSL.CertCAFile := ca_path;
                     end;
 
                     http.Sock.SSL.SNIHost := host;
                 end;
+
+                connects_before := f_connect_count;
+                must_close_after := false;
 
                 try
                     method_succeeded := http.HTTPMethod(method, url);
@@ -831,14 +993,46 @@ begin
                         { A JSON error can exceed the last requested range.
                           Keep its HTTP status; get_stream_range rolls back
                           any error bytes already written. }
-                        if (range_start < 0) or (http.Headers.Count = 0) or
-                            (Copy(http.Headers[0], 1, 5) <> 'HTTP/') or
-                            (http.ResultCode < 400) or (http.ResultCode > 599) then
+                        if (range_start < 0) or
+                            (not nc_http_status_line_received(http)) or
+                            (http.ResultCode < 400) or
+                            (http.ResultCode > 599) then
                         begin
                             raise;
                         end;
                         method_succeeded := true;
+                        must_close_after := true;
                     end;
+                end;
+
+                status_line_received := nc_http_status_line_received(http);
+
+                if method_succeeded and (not status_line_received) then
+                begin
+                    method_succeeded := false;
+                    must_close_after := true;
+                end;
+
+                attempt_timed_out := (http.Sock.LastError = WSAETIMEDOUT) or
+                    (Pos('timed out', LowerCase(http.Sock.LastErrorDesc)) > 0);
+
+                if (attempt = 0) and had_open_socket and
+                    (f_connect_count = connects_before) and
+                    (not method_succeeded) and (not status_line_received) and
+                    (not attempt_timed_out) then
+                begin
+                    if Assigned(memory_response) then
+                    begin
+                        memory_response.http := nil;
+                    end;
+
+                    if Assigned(limited_response) then
+                    begin
+                        limited_response.http := nil;
+                    end;
+
+                    close_connection;
+                    continue;
                 end;
 
                 if method_succeeded then
@@ -850,6 +1044,8 @@ begin
                         http.Headers, 'Content-Range');
                     TryStrToInt64(nc_http_header_value(http.Headers,
                         'Content-Length'), result.content_length);
+                    result.reused_connection := had_open_socket and
+                        (f_connect_count = connects_before);
 
                     if Assigned(memory_response) then
                     begin
@@ -875,16 +1071,39 @@ begin
                         result.error_message := Format('HTTP %d %s',
                             [http.ResultCode, http.ResultString]);
                     end;
+
+                    connection_header := LowerCase(nc_http_header_value(
+                        http.Headers, 'Connection'));
+                    transfer_encoding := LowerCase(nc_http_header_value(
+                        http.Headers, 'Transfer-Encoding'));
+                    response_has_body := (method <> 'HEAD') and
+                        (result.status_code <> 204) and
+                        (result.status_code <> 304) and
+                        ((result.status_code < 100) or
+                        (result.status_code >= 200));
+                    response_framed := (not response_has_body) or
+                        (result.content_length >= 0) or
+                        (Pos('chunked', transfer_encoding) > 0);
+
+                    if must_close_after or (not response_framed) or
+                        (Pos('close', connection_header) > 0) or
+                        (http.Sock.Socket = INVALID_SOCKET) then
+                    begin
+                        close_connection;
+                    end;
                 end
                 else
                 begin
                     result.status_code := 0;
-                    result.etag := nc_http_header_value(http.Headers,
-                        'ETag');
-                    result.content_range := nc_http_header_value(
-                        http.Headers, 'Content-Range');
-                    TryStrToInt64(nc_http_header_value(http.Headers,
-                        'Content-Length'), result.content_length);
+                    if status_line_received then
+                    begin
+                        result.etag := nc_http_header_value(http.Headers,
+                            'ETag');
+                        result.content_range := nc_http_header_value(
+                            http.Headers, 'Content-Range');
+                        TryStrToInt64(nc_http_header_value(http.Headers,
+                            'Content-Length'), result.content_length);
+                    end;
                     result.error_code := 'transport_error';
                     result.error_message := Trim(http.Sock.LastErrorDesc);
                     result.connection_failure := true;
@@ -909,13 +1128,16 @@ begin
                     begin
                         result.error_code := 'tls_certificate_untrusted';
                     end;
+
+                    close_connection;
                 end;
-            finally
-                http.Free;
-            end
+
+                break;
+            end;
         except
             on err : Tnc_http_response_limit_error do
             begin
+                close_connection;
                 result.ok := false;
                 result.status_code := 0;
                 result.body := '';
@@ -926,6 +1148,7 @@ begin
 
             on err : Exception do
             begin
+                close_connection;
                 result.ok := false;
                 result.error_code := 'transport_error';
                 result.error_message := err.Message;
@@ -933,6 +1156,12 @@ begin
             end;
         end;
     finally
+        if Assigned(f_http) then
+        begin
+            THTTPSend(f_http).InputStream := nil;
+            THTTPSend(f_http).OutputStream := nil;
+        end;
+
         limited_response.Free;
         memory_response.Free;
     end;
@@ -944,8 +1173,31 @@ begin
     result := execute_request('GET', url, nil, '', timeout_ms);
 end;
 
+function Tnc_http_client.delete_text(url : string;
+    expected_current_hash : string;
+    timeout_ms : Integer) : Tnc_http_result;
+var
+    normalized_expected : string;
+begin
+    normalized_expected := LowerCase(Trim(expected_current_hash));
+
+    if (normalized_expected <> '') and (normalized_expected <> '*') and
+        (not nc_is_sha256_hex(normalized_expected)) then
+    begin
+        nc_reset_http_result(result);
+        result.error_code := 'invalid_expected_hash';
+        result.error_message :=
+            'Expected current hash must be a hexadecimal SHA-256 value.';
+        exit;
+    end;
+
+    result := execute_request('DELETE', url, nil, normalized_expected,
+        timeout_ms);
+end;
+
 procedure Tnc_http_client.apply_socket_timeouts(sender : TObject);
 begin
+    Inc(f_connect_count);
     TTCPBlockSocket(sender).SetTimeout(TTCPBlockSocket(sender).Tag);
 end;
 

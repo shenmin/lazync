@@ -16,7 +16,8 @@ uses
     nc_client_config,
     nc_http_task,
     nc_remote_browser,
-    nc_sync_engine;
+    nc_sync_engine,
+    nc_work_queue;
 
 type
     Tnc_main_form = class(TForm)
@@ -121,7 +122,19 @@ type
         f_add_filter_button : TButton;
         f_remove_filter_button : TButton;
 
+        f_queue_panel : TPanel;
+        f_queue_header_panel : TPanel;
+        f_queue_summary_label : TLabel;
+        f_queue_retry_button : TButton;
+        f_queue_cancel_button : TButton;
+        f_queue_ignore_button : TButton;
+        f_queue_list : TListView;
+        f_activity_splitter : TSplitter;
         f_activity_memo : TMemo;
+        f_queue_items : Tnc_work_item_snapshots;
+        f_queue_total_count : Integer;
+        f_last_queue_revision : QWord;
+        f_last_queue_countdown_tick : QWord;
 
         f_tray_icon : TTrayIcon;
         f_tray_menu : TPopupMenu;
@@ -194,6 +207,16 @@ type
         function ui_text(en_text : string; cn_text : string) : string;
         procedure update_file_navigation;
         procedure update_language;
+        procedure update_queue_buttons;
+        procedure refresh_work_queue_ui(force : Boolean);
+        function format_work_kind(kind : Tnc_work_item_kind) : string;
+        function format_work_state(state : Tnc_work_item_state) : string;
+        function format_work_progress(
+            const item : Tnc_work_item_snapshot) : string;
+        function format_work_details(const item : Tnc_work_item_snapshot;
+            now_unix : Int64) : string;
+        function selected_work_item(
+            out item : Tnc_work_item_snapshot) : Boolean;
         procedure update_tray;
         function web_url : string;
 
@@ -212,8 +235,15 @@ type
         function show_confirm_dialog(message_text : string) : Boolean;
         procedure cancel_modal_forms;
         function confirm_certificate(task : Tnc_http_task) : Boolean;
+        function confirm_mass_deletion(delete_count : Integer;
+            baseline_count : Integer) : Integer;
         procedure on_refresh_click(sender : TObject);
         procedure on_remove_filter_click(sender : TObject);
+        procedure on_queue_select_item(sender : TObject; item : TListItem;
+            selected : Boolean);
+        procedure on_queue_retry_click(sender : TObject);
+        procedure on_queue_cancel_click(sender : TObject);
+        procedure on_queue_ignore_click(sender : TObject);
         procedure on_save_settings_click(sender : TObject);
         procedure on_sync_timer(sender : TObject);
         procedure on_test_click(sender : TObject);
@@ -247,6 +277,7 @@ uses
     synacode,
     nc_auth_protocol,
     nc_certificate_dialog,
+    nc_delete_confirm_dialog,
     nc_errors,
     nc_file_ops,
     nc_filter_rules,
@@ -295,6 +326,10 @@ begin
     f_auto_login_retry_delay_ms := nc_auto_login_initial_retry_ms;
     f_busy := false;
     f_closing := false;
+    f_queue_items := nil;
+    f_queue_total_count := 0;
+    f_last_queue_revision := 0;
+    f_last_queue_countdown_tick := 0;
     f_certificate_retry_kind := nc_http_task_health;
     f_certificate_retry_pending := false;
     f_certificate_review_required := false;
@@ -761,6 +796,19 @@ begin
         nc_page_horizontal_margin;
     f_filter_list.SetBounds(nc_page_horizontal_margin, 66,
         content_width, content_height);
+
+    if Assigned(f_queue_header_panel) and
+        (f_queue_header_panel.ClientWidth > 320) then
+    begin
+        right_edge := f_queue_header_panel.ClientWidth;
+        f_queue_ignore_button.SetBounds(right_edge - 88, 2, 88, 30);
+        f_queue_cancel_button.SetBounds(
+            f_queue_ignore_button.Left - 8 - 88, 2, 88, 30);
+        f_queue_retry_button.SetBounds(
+            f_queue_cancel_button.Left - 8 - 102, 2, 102, 30);
+        f_queue_summary_label.SetBounds(0, 7,
+            f_queue_retry_button.Left - 12, 22);
+    end;
 end;
 
 procedure Tnc_main_form.build_login_tab;
@@ -965,11 +1013,93 @@ begin
 end;
 
 procedure Tnc_main_form.build_activity_tab;
+var
+    column : TListColumn;
 begin
+    f_queue_panel := TPanel.Create(self);
+    f_queue_panel.Parent := f_activity_tab;
+    f_queue_panel.Align := alTop;
+    f_queue_panel.BevelOuter := bvNone;
+    f_queue_panel.Height := 185;
+    f_queue_panel.Constraints.MinHeight := 120;
+    f_queue_panel.BorderSpacing.Left := nc_page_horizontal_margin;
+    f_queue_panel.BorderSpacing.Right := nc_page_horizontal_margin;
+    f_queue_panel.BorderSpacing.Top := 12;
+
+    f_queue_header_panel := TPanel.Create(self);
+    f_queue_header_panel.Parent := f_queue_panel;
+    f_queue_header_panel.Align := alTop;
+    f_queue_header_panel.BevelOuter := bvNone;
+    f_queue_header_panel.Height := 34;
+    f_queue_header_panel.BorderSpacing.Bottom := 6;
+
+    f_queue_summary_label := TLabel.Create(self);
+    f_queue_summary_label.Parent := f_queue_header_panel;
+    f_queue_summary_label.SetBounds(0, 7, 360, 22);
+    f_queue_summary_label.AutoSize := false;
+    f_queue_summary_label.Font.Color := clGrayText;
+
+    f_queue_retry_button := TButton.Create(self);
+    f_queue_retry_button.Parent := f_queue_header_panel;
+    f_queue_retry_button.SetBounds(430, 2, 102, 30);
+    f_queue_retry_button.Enabled := false;
+    f_queue_retry_button.OnClick := @on_queue_retry_click;
+
+    f_queue_cancel_button := TButton.Create(self);
+    f_queue_cancel_button.Parent := f_queue_header_panel;
+    f_queue_cancel_button.SetBounds(540, 2, 88, 30);
+    f_queue_cancel_button.Enabled := false;
+    f_queue_cancel_button.OnClick := @on_queue_cancel_click;
+
+    f_queue_ignore_button := TButton.Create(self);
+    f_queue_ignore_button.Parent := f_queue_header_panel;
+    f_queue_ignore_button.SetBounds(636, 2, 88, 30);
+    f_queue_ignore_button.Enabled := false;
+    f_queue_ignore_button.OnClick := @on_queue_ignore_click;
+
+    f_queue_list := TListView.Create(self);
+    f_queue_list.Parent := f_queue_panel;
+    f_queue_list.Align := alClient;
+    f_queue_list.ViewStyle := vsReport;
+    f_queue_list.ReadOnly := true;
+    f_queue_list.RowSelect := true;
+    f_queue_list.HideSelection := false;
+    f_queue_list.GridLines := false;
+    f_queue_list.Font.Name := nc_ui_font_name;
+    f_queue_list.Font.Size := 9;
+    f_queue_list.OnSelectItem := @on_queue_select_item;
+
+    column := f_queue_list.Columns.Add;
+    column.Caption := 'Path';
+    column.Width := 250;
+    column := f_queue_list.Columns.Add;
+    column.Caption := 'Action';
+    column.Width := 80;
+    column := f_queue_list.Columns.Add;
+    column.Caption := 'Status';
+    column.Width := 95;
+    column := f_queue_list.Columns.Add;
+    column.Caption := 'Progress';
+    column.Width := 135;
+    column := f_queue_list.Columns.Add;
+    column.Caption := 'Details';
+    column.Width := 190;
+
+    f_activity_splitter := TSplitter.Create(self);
+    f_activity_splitter.Parent := f_activity_tab;
+    f_activity_splitter.Align := alTop;
+    f_activity_splitter.Top := f_queue_panel.Top + f_queue_panel.Height;
+    f_activity_splitter.Height := 6;
+    f_activity_splitter.MinSize := 90;
+
     f_activity_memo := TMemo.Create(self);
     f_activity_memo.Parent := f_activity_tab;
     f_activity_memo.Align := alClient;
-    f_activity_memo.BorderSpacing.Around := nc_page_horizontal_margin;
+    f_activity_memo.Constraints.MinHeight := 90;
+    f_activity_memo.BorderSpacing.Left := nc_page_horizontal_margin;
+    f_activity_memo.BorderSpacing.Right := nc_page_horizontal_margin;
+    f_activity_memo.BorderSpacing.Bottom := nc_page_horizontal_margin;
+    f_activity_memo.BorderSpacing.Top := 4;
     f_activity_memo.ReadOnly := true;
     f_activity_memo.ScrollBars := ssAutoVertical;
     f_activity_memo.Font.Name := nc_ui_font_name;
@@ -1183,6 +1313,15 @@ begin
     f_file_list.Columns[0].Caption := ui_text('Name', '名称');
     f_file_list.Columns[1].Caption := ui_text('Size', '大小');
     f_file_list.Columns[2].Caption := ui_text('Modified', '修改时间');
+    f_queue_retry_button.Caption := ui_text('Retry now', '立即重试');
+    f_queue_cancel_button.Caption := ui_text('Cancel', '取消');
+    f_queue_ignore_button.Caption := ui_text('Ignore', '忽略');
+    f_queue_list.Columns[0].Caption := ui_text('Path', '路径');
+    f_queue_list.Columns[1].Caption := ui_text('Action', '操作');
+    f_queue_list.Columns[2].Caption := ui_text('Status', '状态');
+    f_queue_list.Columns[3].Caption := ui_text('Progress', '进度');
+    f_queue_list.Columns[4].Caption := ui_text('Details', '详情');
+    refresh_work_queue_ui(true);
     layout_tabs;
     set_sync_status(f_sync_status_code);
 
@@ -1819,6 +1958,7 @@ end;
 
 procedure Tnc_main_form.drain_sync_events;
 var
+    mass_choice : Integer;
     sync_event : Tnc_sync_event;
 begin
     if not Assigned(f_sync_engine) then
@@ -1858,6 +1998,84 @@ begin
                 append_activity(ui_text('Deleted locally: ',
                     '本地已删除：') + sync_event.relative_path);
                 f_sync_refresh_pending := true;
+            end;
+
+            nc_sync_remote_deleted:
+            begin
+                set_sync_status(nc_sync_ui_running);
+                append_activity(ui_text(
+                    'Deleted on server (moved to Trash): ',
+                    '已在服务端删除（移入回收站）：') +
+                    sync_event.relative_path);
+                f_sync_refresh_pending := true;
+            end;
+
+            nc_sync_remote_kept:
+            begin
+                set_sync_status(nc_sync_ui_running);
+                append_activity(ui_text(
+                    'Kept newer server version after local deletion: ',
+                    '本地删除后服务端已有新版本，已保留并重新下载：') +
+                    sync_event.relative_path);
+                show_tray_notification('sync-remote-kept',
+                    ui_text('Server file was updated',
+                        '服务端文件已有新版本'),
+                    ui_text('Downloaded the newer server version of: ',
+                        '已保留并重新下载服务端新版本：') +
+                    sync_event.relative_path, bfInfo);
+                f_sync_refresh_pending := true;
+            end;
+
+            nc_sync_mass_delete_prompt:
+            begin
+                set_sync_status(nc_sync_ui_paused);
+                append_activity(Format(ui_text(
+                    'Paused mass deletion (%d of %d files) awaiting confirmation.',
+                    '检测到 %d / %d 个本地文件缺失，已暂停同步并等待确认。'),
+                    [sync_event.item_count, sync_event.total_count]));
+                show_tray_notification('sync-mass-delete',
+                    ui_text('Confirm mass file deletion',
+                        '确认大批量文件删除'),
+                    Format(ui_text(
+                        '%d local files are missing. Open Lazync to confirm.',
+                        '检测到 %d 个本地文件缺失，请确认处理方式。'),
+                        [sync_event.item_count]), bfWarning);
+                mass_choice := confirm_mass_deletion(sync_event.item_count,
+                    sync_event.total_count);
+
+                if f_shutdown_pending or f_closing or
+                    (not Assigned(f_sync_engine)) then
+                begin
+                    break;
+                end;
+
+                if mass_choice = Ord(nc_mass_delete_dialog_approve) then
+                begin
+                    set_sync_status(nc_sync_ui_running);
+                    append_activity(ui_text(
+                        'Confirmed mass deletion on server.',
+                        '已确认同步删除到服务端。'));
+                    f_sync_engine.resolve_mass_delete(nc_mass_delete_approve);
+                end
+                else if mass_choice = Ord(nc_mass_delete_dialog_restore) then
+                begin
+                    set_sync_status(nc_sync_ui_running);
+                    append_activity(ui_text(
+                        'Restoring missing files from server.',
+                        '正在从服务端恢复缺失文件到本地。'));
+                    f_sync_engine.resolve_mass_delete(
+                        nc_mass_delete_restore_local);
+                end
+                else
+                begin
+                    f_sync_paused := true;
+                    stop_sync;
+                    set_sync_status(nc_sync_ui_paused);
+                    append_activity(ui_text(
+                        'Synchronization kept paused before mass deletion.',
+                        '已保持暂停同步，未向服务端传播删除。'));
+                    break;
+                end;
             end;
 
             nc_sync_directory_uploaded:
@@ -2297,6 +2515,7 @@ begin
     end;
 
     set_sync_status(nc_sync_ui_inactive);
+    refresh_work_queue_ui(true);
 end;
 
 procedure Tnc_main_form.reap_retired_engines(wait : Boolean);
@@ -4190,6 +4409,7 @@ begin
     end;
 
     drain_sync_events;
+    refresh_work_queue_ui(false);
 
     if f_auto_login_pending and (not f_authenticated) and (not f_busy) and
         (GetTickCount64 >= f_auto_login_retry_at) then
@@ -4269,6 +4489,23 @@ begin
     if f_shutdown_pending then
     begin
         result := false;
+    end;
+end;
+
+function Tnc_main_form.confirm_mass_deletion(delete_count : Integer;
+    baseline_count : Integer) : Integer;
+begin
+    Inc(f_modal_depth);
+    try
+        result := Ord(nc_confirm_mass_deletion(self, delete_count,
+            baseline_count, Trim(f_folder_edit.Text), is_cn));
+    finally
+        Dec(f_modal_depth);
+    end;
+
+    if f_shutdown_pending then
+    begin
+        result := Ord(nc_mass_delete_dialog_keep_paused);
     end;
 end;
 
@@ -4393,6 +4630,348 @@ begin
         f_filter_list.Items.Delete(f_filter_list.ItemIndex);
         persist_filters;
         append_activity(ui_text('Filter removed.', '过滤规则已删除。'));
+    end;
+end;
+
+function Tnc_main_form.format_work_kind(kind : Tnc_work_item_kind) : string;
+begin
+    case kind of
+        nc_work_upload:
+            result := ui_text('Upload', '上传');
+        nc_work_download:
+            result := ui_text('Download', '下载');
+        nc_work_delete:
+            result := ui_text('Delete', '删除');
+    end;
+end;
+
+function Tnc_main_form.format_work_state(state : Tnc_work_item_state) : string;
+begin
+    case state of
+        nc_work_queued:
+            result := ui_text('Queued', '排队中');
+        nc_work_transferring:
+            result := ui_text('Transferring', '传输中');
+        nc_work_backoff:
+            result := ui_text('Retry wait', '等待重试');
+        nc_work_conflict:
+            result := ui_text('Conflict', '冲突');
+        nc_work_cancelled:
+            result := ui_text('Cancelled', '已取消');
+        nc_work_ignored:
+            result := ui_text('Ignored', '已忽略');
+    end;
+end;
+
+function Tnc_main_form.format_work_progress(
+    const item : Tnc_work_item_snapshot) : string;
+var
+    percent : Int64;
+begin
+    if item.kind = nc_work_delete then
+    begin
+        if item.total_bytes > 0 then
+        begin
+            result := nc_format_file_size(item.total_bytes);
+        end
+        else
+        begin
+            result := '-';
+        end;
+        exit;
+    end;
+
+    if (item.total_bytes > 0) and
+        ((item.state = nc_work_transferring) or
+        (item.transferred_bytes > 0)) then
+    begin
+        percent := (item.transferred_bytes * 100) div item.total_bytes;
+
+        if percent < 0 then
+        begin
+            percent := 0;
+        end
+        else if percent > 100 then
+        begin
+            percent := 100;
+        end;
+
+        result := Format('%d%% (%s / %s)', [percent,
+            nc_format_file_size(item.transferred_bytes),
+            nc_format_file_size(item.total_bytes)]);
+    end
+    else if item.total_bytes > 0 then
+    begin
+        result := nc_format_file_size(item.total_bytes);
+    end
+    else
+    begin
+        result := '-';
+    end;
+end;
+
+function Tnc_main_form.format_work_details(
+    const item : Tnc_work_item_snapshot; now_unix : Int64) : string;
+var
+    remaining_seconds : Int64;
+begin
+    case item.state of
+        nc_work_backoff,
+        nc_work_conflict:
+        begin
+            remaining_seconds := item.retry_at_unix - now_unix;
+
+            if remaining_seconds > 0 then
+            begin
+                result := Format(ui_text('Retry in %ds (#%d)',
+                    '%d 秒后重试（第 %d 次）'),
+                    [remaining_seconds, item.attempts]);
+            end
+            else
+            begin
+                result := Format(ui_text('Retrying soon (#%d)',
+                    '即将重试（第 %d 次）'), [item.attempts]);
+            end;
+
+            if item.error_message <> '' then
+            begin
+                result := result + ': ' + item.error_message;
+            end;
+        end;
+
+        nc_work_cancelled:
+            result := ui_text('Cancelled by user', '已由用户取消');
+
+        nc_work_ignored:
+            result := ui_text('Ignored until file changes',
+                '已忽略（文件变更后恢复）');
+
+        else
+            result := item.error_message;
+    end;
+end;
+
+function Tnc_main_form.selected_work_item(
+    out item : Tnc_work_item_snapshot) : Boolean;
+var
+    selected_index : Integer;
+begin
+    result := false;
+    item := Default(Tnc_work_item_snapshot);
+
+    if (not Assigned(f_queue_list)) or
+        (not Assigned(f_queue_list.Selected)) then
+    begin
+        exit;
+    end;
+
+    selected_index := f_queue_list.Selected.Index;
+
+    if (selected_index >= 0) and (selected_index < Length(f_queue_items)) then
+    begin
+        item := f_queue_items[selected_index];
+        result := true;
+    end;
+end;
+
+procedure Tnc_main_form.update_queue_buttons;
+var
+    has_engine : Boolean;
+    item : Tnc_work_item_snapshot;
+begin
+    if not Assigned(f_queue_retry_button) then
+    begin
+        exit;
+    end;
+
+    has_engine := Assigned(f_sync_engine) and (not f_sync_paused);
+
+    if (not has_engine) or (not selected_work_item(item)) then
+    begin
+        f_queue_retry_button.Enabled := false;
+        f_queue_cancel_button.Enabled := false;
+        f_queue_ignore_button.Enabled := false;
+        exit;
+    end;
+
+    f_queue_retry_button.Enabled := item.state <> nc_work_transferring;
+    f_queue_cancel_button.Enabled := not (item.state in
+        [nc_work_cancelled, nc_work_ignored]);
+    f_queue_ignore_button.Enabled := item.state <> nc_work_ignored;
+end;
+
+procedure Tnc_main_form.refresh_work_queue_ui(force : Boolean);
+var
+    current_revision : QWord;
+    has_countdown : Boolean;
+    index : Integer;
+    list_item : TListItem;
+    now_tick : QWord;
+    now_unix : Int64;
+    selected_id : string;
+    selected_snapshot : Tnc_work_item_snapshot;
+begin
+    if not Assigned(f_queue_list) then
+    begin
+        exit;
+    end;
+
+    if not Assigned(f_sync_engine) then
+    begin
+        if force or (Length(f_queue_items) > 0) or
+            (f_last_queue_revision <> 0) then
+        begin
+            f_queue_items := nil;
+            f_queue_total_count := 0;
+            f_last_queue_revision := 0;
+            f_queue_list.Items.Clear;
+            f_queue_summary_label.Caption := ui_text('Work queue: idle',
+                '工作队列：空闲');
+            update_queue_buttons;
+        end;
+        exit;
+    end;
+
+    current_revision := f_sync_engine.work_queue_revision;
+    now_tick := GetTickCount64;
+    has_countdown := false;
+
+    for index := 0 to Length(f_queue_items) - 1 do
+    begin
+        if f_queue_items[index].state in
+            [nc_work_backoff, nc_work_conflict] then
+        begin
+            has_countdown := true;
+            break;
+        end;
+    end;
+
+    if (not force) and (current_revision = f_last_queue_revision) and
+        ((not has_countdown) or
+        (now_tick - f_last_queue_countdown_tick < 1000)) then
+    begin
+        exit;
+    end;
+
+    selected_id := '';
+
+    if selected_work_item(selected_snapshot) then
+    begin
+        selected_id := selected_snapshot.item_id;
+    end;
+
+    f_last_queue_revision := current_revision;
+    f_last_queue_countdown_tick := now_tick;
+    f_queue_items := f_sync_engine.snapshot_work_queue(500,
+        f_queue_total_count);
+    now_unix := DateTimeToUnix(Now, false);
+
+    f_queue_list.Items.BeginUpdate;
+    try
+        f_queue_list.Items.Clear;
+
+        for index := 0 to Length(f_queue_items) - 1 do
+        begin
+            list_item := f_queue_list.Items.Add;
+            list_item.Caption := f_queue_items[index].relative_path;
+            list_item.SubItems.Add(format_work_kind(f_queue_items[index].kind));
+            list_item.SubItems.Add(
+                format_work_state(f_queue_items[index].state));
+            list_item.SubItems.Add(format_work_progress(f_queue_items[index]));
+            list_item.SubItems.Add(
+                format_work_details(f_queue_items[index], now_unix));
+
+            if (selected_id <> '') and
+                (f_queue_items[index].item_id = selected_id) then
+            begin
+                list_item.Selected := true;
+                list_item.Focused := true;
+            end;
+        end;
+    finally
+        f_queue_list.Items.EndUpdate;
+    end;
+
+    if f_queue_total_count <= 0 then
+    begin
+        f_queue_summary_label.Caption := ui_text('Work queue: idle',
+            '工作队列：空闲');
+    end
+    else if Length(f_queue_items) < f_queue_total_count then
+    begin
+        f_queue_summary_label.Caption := Format(ui_text(
+            'Work queue: showing %d of %d items',
+            '工作队列：显示前 %d / %d 项'),
+            [Length(f_queue_items), f_queue_total_count]);
+    end
+    else
+    begin
+        f_queue_summary_label.Caption := Format(ui_text(
+            'Work queue: %d item(s)', '工作队列：%d 项'),
+            [f_queue_total_count]);
+    end;
+
+    update_queue_buttons;
+end;
+
+procedure Tnc_main_form.on_queue_select_item(sender : TObject;
+    item : TListItem; selected : Boolean);
+begin
+    if Assigned(sender) and Assigned(item) and selected then
+    begin
+    end;
+
+    update_queue_buttons;
+end;
+
+procedure Tnc_main_form.on_queue_retry_click(sender : TObject);
+var
+    item : Tnc_work_item_snapshot;
+begin
+    if Assigned(sender) then
+    begin
+    end;
+
+    if Assigned(f_sync_engine) and selected_work_item(item) and
+        f_sync_engine.retry_work_item(item.item_id) then
+    begin
+        append_activity(ui_text('Retry requested: ', '已请求立即重试：') +
+            item.relative_path);
+        refresh_work_queue_ui(true);
+    end;
+end;
+
+procedure Tnc_main_form.on_queue_cancel_click(sender : TObject);
+var
+    item : Tnc_work_item_snapshot;
+begin
+    if Assigned(sender) then
+    begin
+    end;
+
+    if Assigned(f_sync_engine) and selected_work_item(item) and
+        f_sync_engine.cancel_work_item(item.item_id) then
+    begin
+        append_activity(ui_text('Cancelled queue item: ', '已取消队列项：') +
+            item.relative_path);
+        refresh_work_queue_ui(true);
+    end;
+end;
+
+procedure Tnc_main_form.on_queue_ignore_click(sender : TObject);
+var
+    item : Tnc_work_item_snapshot;
+begin
+    if Assigned(sender) then
+    begin
+    end;
+
+    if Assigned(f_sync_engine) and selected_work_item(item) and
+        f_sync_engine.ignore_work_item(item.item_id) then
+    begin
+        append_activity(ui_text('Ignored queue item: ', '已忽略队列项：') +
+            item.relative_path);
+        refresh_work_queue_ui(true);
     end;
 end;
 

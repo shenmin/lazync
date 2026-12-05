@@ -19,7 +19,9 @@ type
     );
 
     Tnc_library_change_handler = procedure(kind : Tnc_library_change_kind;
-        relative_path : string; source_path : string) of object;
+        relative_path : string; source_path : string;
+        file_size : Int64; content_hash : string;
+        file_id : string) of object;
 
     Tnc_file_entry = record
         relative_path : string;
@@ -45,6 +47,16 @@ type
     end;
 
     Tnc_library_entries = array of Tnc_library_entry;
+
+    Tnc_trash_entry = record
+        trash_id : string;
+        relative_path : string;
+        file_id : string;
+        size : Int64;
+        deleted_unix : Int64;
+    end;
+
+    Tnc_trash_entries = array of Tnc_trash_entry;
 
     Tnc_file_library = class
     private
@@ -79,6 +91,9 @@ type
         function legacy_file_id_unlocked(relative_path : string) : string;
         function current_hash_unlocked(relative_path : string;
             target_path : string) : string;
+        procedure current_size_and_hash_unlocked(relative_path : string;
+            target_path : string; out size : Int64;
+            out content_hash : string);
         procedure seed_hash_unlocked(relative_path : string;
             target_path : string; content_hash : string);
         function live_directory_path_unlocked(relative_path : string) : string;
@@ -89,7 +104,9 @@ type
         function normalize_library_path_unlocked(relative_path : string) : string;
         procedure invalidate_listing_cache_unlocked;
         procedure notify_change_unlocked(kind : Tnc_library_change_kind;
-            relative_path : string; source_path : string = '');
+            relative_path : string; source_path : string = '';
+            file_size : Int64 = -1; content_hash : string = '';
+            file_id : string = '');
         procedure recover_transaction_unlocked(transaction_path : string);
         procedure recover_transactions_unlocked;
         procedure remove_hash_cache_unlocked(relative_path : string);
@@ -112,7 +129,10 @@ type
         procedure validate_expected_current_unlocked(relative_path : string;
             target_path : string; expected_hash : string);
         procedure validate_file_id_unlocked(value : string);
+        procedure validate_trash_id(trash_id : string);
         procedure validate_version_id(version_id : string);
+        function read_trash_entry_unlocked(trash_id : string;
+            out entry : Tnc_trash_entry) : Boolean;
         procedure write_transaction_unlocked(transaction_path : string; content : RawByteString);
         procedure write_mapping_unlocked(relative_path : string; file_id : string);
         function write_temp_stream(source : TStream; expected_hash : string;
@@ -158,7 +178,17 @@ type
         function create_version(relative_path : string) : string;
         function list_versions(relative_path : string) : TStringList;
         procedure restore_version(relative_path : string; version_id : string);
-        function delete_live_file_to_trash(relative_path : string) : string;
+        function delete_live_file_to_trash(relative_path : string;
+            expected_current_hash : string = '') : string;
+        function index_entry_path(mapping_hash : string) : string;
+        function version_dir_path(current_file_id : string) : string;
+        function trash_data_path(trash_id : string) : string;
+        function trash_meta_path(trash_id : string) : string;
+        function get_trash_entry(trash_id : string;
+            out entry : Tnc_trash_entry) : Boolean;
+        function list_trash_entries(
+            max_count : Integer = 10000) : Tnc_trash_entries;
+        function restore_trash_entry(trash_id : string) : string;
         procedure move_live_file(source_relative_path : string; target_relative_path : string);
         procedure list_relative_files(list : TStrings; max_count : Integer = 10000);
         function list_directory(relative_path : string;
@@ -245,13 +275,15 @@ end;
 
 procedure Tnc_file_library.notify_change_unlocked(
     kind : Tnc_library_change_kind; relative_path : string;
-    source_path : string);
+    source_path : string; file_size : Int64; content_hash : string;
+    file_id : string);
 begin
     invalidate_listing_cache_unlocked;
 
     if Assigned(f_on_change) then
     begin
-        f_on_change(kind, relative_path, source_path);
+        f_on_change(kind, relative_path, source_path, file_size,
+            content_hash, file_id);
     end;
 end;
 
@@ -309,6 +341,27 @@ end;
 function Tnc_file_library.get_index_path : string;
 begin
     result := nc_join_path(get_meta_path, 'index');
+end;
+
+function Tnc_file_library.index_entry_path(mapping_hash : string) : string;
+begin
+    result := nc_sharded_index_file_path(index_path, LowerCase(Trim(mapping_hash)));
+end;
+
+function Tnc_file_library.version_dir_path(current_file_id : string) : string;
+begin
+    result := nc_sharded_version_dir_path(versions_path,
+        LowerCase(Trim(current_file_id)));
+end;
+
+function Tnc_file_library.trash_data_path(trash_id : string) : string;
+begin
+    result := nc_sharded_trash_file_path(trash_path, Trim(trash_id), '.data');
+end;
+
+function Tnc_file_library.trash_meta_path(trash_id : string) : string;
+begin
+    result := nc_sharded_trash_file_path(trash_path, Trim(trash_id), '.meta');
 end;
 
 procedure Tnc_file_library.acquire_instance_lock_unlocked;
@@ -582,6 +635,13 @@ begin
 
         if not SysUtils.DirectoryExists(directory_path) then
         begin
+            if nc_path_exists(directory_path) then
+            begin
+                nc_raise_error(nc_error_conflict,
+                    'A file or unsupported entry exists at the directory path.',
+                    409);
+            end;
+
             nc_raise_error(nc_error_not_found, 'Directory not found.', 404);
         end;
 
@@ -718,11 +778,21 @@ end;
 function Tnc_file_library.current_hash_unlocked(relative_path : string;
     target_path : string) : string;
 var
+    size : Int64;
+begin
+    current_size_and_hash_unlocked(relative_path, target_path, size, result);
+end;
+
+procedure Tnc_file_library.current_size_and_hash_unlocked(
+    relative_path : string; target_path : string; out size : Int64;
+    out content_hash : string);
+var
     stream : TFileStream;
 begin
     stream := TFileStream.Create(target_path, fmOpenRead or fmShareDenyWrite);
     try
-        result := stream_hash(relative_path, stream);
+        size := stream.Size;
+        content_hash := stream_hash(relative_path, stream);
     finally
         stream.Free;
     end;
@@ -864,24 +934,30 @@ end;
   moved to the Unicode-folded name the first time the path is used. }
 function Tnc_file_library.file_id_mapping_path_unlocked(relative_path : string) : string;
 var
+    folded_hash : string;
+    legacy_hash : string;
     legacy_path : string;
     normalized_path : string;
+    target_dir : string;
 begin
     normalized_path := normalize_library_path_unlocked(relative_path);
-    result := nc_join_path(index_path,
-        nc_sha256_string(nc_path_case_key(normalized_path)) + '.meta');
+    folded_hash := nc_sha256_string(nc_path_case_key(normalized_path));
+    result := index_entry_path(folded_hash);
 
     if SysUtils.FileExists(result) then
     begin
         exit;
     end;
 
-    legacy_path := nc_join_path(index_path,
-        nc_sha256_string(LowerCase(normalized_path)) + '.meta');
+    legacy_hash := nc_sha256_string(LowerCase(normalized_path));
+    legacy_path := index_entry_path(legacy_hash);
 
     if (legacy_path <> result) and SysUtils.FileExists(legacy_path) then
     begin
         nc_assert_path_has_no_links(legacy_path);
+        target_dir := ExtractFileDir(result);
+        nc_ensure_directory(target_dir);
+        nc_assert_path_has_no_links(target_dir);
         nc_atomic_move_file(legacy_path, result);
     end;
 end;
@@ -889,10 +965,16 @@ end;
 procedure Tnc_file_library.write_mapping_unlocked(relative_path : string; file_id : string);
 var
     content : RawByteString;
+    mapping_dir : string;
+    mapping_path : string;
 begin
     content := 'id=' + file_id + LineEnding +
         'path=' + normalize_library_path_unlocked(relative_path) + LineEnding;
-    nc_write_string_file_atomic(file_id_mapping_path_unlocked(relative_path), tmp_path, content);
+    mapping_path := file_id_mapping_path_unlocked(relative_path);
+    mapping_dir := ExtractFileDir(mapping_path);
+    nc_ensure_directory(mapping_dir);
+    nc_assert_path_has_no_links(mapping_dir);
+    nc_write_string_file_atomic(mapping_path, tmp_path, content);
 end;
 
 function Tnc_file_library.find_file_id_unlocked(relative_path : string;
@@ -939,7 +1021,7 @@ begin
 
     legacy_id := legacy_file_id_unlocked(relative_path);
 
-    if DirectoryExists(nc_join_path(versions_path, legacy_id)) then
+    if DirectoryExists(version_dir_path(legacy_id)) then
     begin
         result := legacy_id;
     end
@@ -1066,8 +1148,8 @@ begin
             end;
 
             live_path := live_file_path_unlocked(source_relative);
-            data_path := nc_join_path(trash_path, trash_id + '.data');
-            metadata_path := nc_join_path(trash_path, trash_id + '.meta');
+            data_path := trash_data_path(trash_id);
+            metadata_path := trash_meta_path(trash_id);
             live_exists := SysUtils.FileExists(live_path);
             target_exists := SysUtils.FileExists(data_path);
             source_mapping := file_id_mapping_path_unlocked(source_relative);
@@ -1080,6 +1162,8 @@ begin
 
             if target_exists then
             begin
+                nc_ensure_directory(ExtractFileDir(metadata_path));
+                nc_assert_path_has_no_links(ExtractFileDir(metadata_path));
                 nc_write_string_file_atomic(metadata_path, tmp_path,
                     'path=' + source_relative + LineEnding +
                     'file_id=' + current_file_id + LineEnding);
@@ -1096,6 +1180,63 @@ begin
                 if nc_path_exists(metadata_path) then
                 begin
                     nc_delete_file_checked(metadata_path);
+                end;
+            end;
+        end
+        else if (operation = 'restore_trash') then
+        begin
+            target_relative := normalize_library_path_unlocked(
+                transaction.Values['target_path']);
+            trash_id := transaction.Values['trash_id'];
+
+            if (trash_id = '') or (Length(trash_id) > 64) then
+            begin
+                nc_raise_error(nc_error_storage_failure,
+                    'Interrupted trash restore transaction is invalid.');
+            end;
+
+            for trash_index := 1 to Length(trash_id) do
+            begin
+                if not (trash_id[trash_index] in ['0'..'9', 'a'..'f', '-']) then
+                begin
+                    nc_raise_error(nc_error_storage_failure,
+                        'Interrupted trash restore transaction is invalid.');
+                end;
+            end;
+
+            target_path := live_file_path_unlocked(target_relative);
+            data_path := trash_data_path(trash_id);
+            metadata_path := trash_meta_path(trash_id);
+            live_exists := SysUtils.FileExists(target_path);
+            target_exists := SysUtils.FileExists(data_path);
+            target_mapping := file_id_mapping_path_unlocked(target_relative);
+
+            if live_exists = target_exists then
+            begin
+                nc_raise_error(nc_error_storage_failure,
+                    'Unable to recover an interrupted trash restore.');
+            end;
+
+            if live_exists then
+            begin
+                write_mapping_unlocked(target_relative, current_file_id);
+
+                if nc_path_exists(metadata_path) then
+                begin
+                    nc_delete_file_checked(metadata_path);
+                end;
+            end
+            else
+            begin
+                nc_ensure_directory(ExtractFileDir(metadata_path));
+                nc_assert_path_has_no_links(ExtractFileDir(metadata_path));
+                nc_write_string_file_atomic(metadata_path, tmp_path,
+                    'path=' + target_relative + LineEnding +
+                    'file_id=' + current_file_id + LineEnding);
+
+                if nc_path_exists(target_mapping) then
+                begin
+                    nc_delete_file_checked(target_mapping);
                 end;
             end;
         end
@@ -1176,7 +1317,7 @@ begin
     end
     else
     begin
-        result := nc_join_path(versions_path, current_file_id);
+        result := version_dir_path(current_file_id);
         nc_assert_path_has_no_links(result);
     end;
 end;
@@ -1437,6 +1578,7 @@ function Tnc_file_library.replace_live_file_unlocked(normalized_path : string;
     prepared_path : string; content_hash : string;
     expected_current_hash : string) : Int64;
 var
+    current_file_id : string;
     target_path : string;
 begin
     target_path := live_file_path_unlocked(normalized_path);
@@ -1459,9 +1601,10 @@ begin
     ensure_parent_dir_unlocked(target_path);
     nc_atomic_replace_file(prepared_path, target_path);
     seed_hash_unlocked(normalized_path, target_path, content_hash);
-    find_file_id_unlocked(normalized_path, true);
+    current_file_id := find_file_id_unlocked(normalized_path, true);
     purge_old_versions_unlocked(normalized_path);
-    notify_change_unlocked(nc_library_file_upsert, normalized_path);
+    notify_change_unlocked(nc_library_file_upsert, normalized_path, '',
+        result, content_hash, current_file_id);
 end;
 
 function Tnc_file_library.create_version_unlocked(relative_path : string;
@@ -1482,6 +1625,7 @@ begin
 
     version_dir := make_version_dir_unlocked(relative_path, true);
     nc_ensure_directory(version_dir);
+    nc_assert_path_has_no_links(version_dir);
     result := FormatDateTime('yyyymmddhhnnsszzz', LocalTimeToUniversal(Now)) +
         '-' + nc_make_unique_id;
     version_path := nc_join_path(version_dir, result);
@@ -1587,6 +1731,24 @@ begin
     end;
 end;
 
+procedure Tnc_file_library.validate_trash_id(trash_id : string);
+var
+    index : Integer;
+begin
+    if (trash_id = '') or (Length(trash_id) > 64) then
+    begin
+        nc_raise_error(nc_error_bad_request, 'Trash id is invalid.', 400);
+    end;
+
+    for index := 1 to Length(trash_id) do
+    begin
+        if not (trash_id[index] in ['0'..'9', 'a'..'f', '-']) then
+        begin
+            nc_raise_error(nc_error_bad_request, 'Trash id is invalid.', 400);
+        end;
+    end;
+end;
+
 procedure Tnc_file_library.validate_version_id(version_id : string);
 var
     index : Integer;
@@ -1607,7 +1769,10 @@ end;
 
 procedure Tnc_file_library.restore_version(relative_path : string; version_id : string);
 var
+    current_file_id : string;
     normalized_path : string;
+    restored_hash : string;
+    restored_size : Int64;
     target_path : string;
     temp_path : string;
     version_dir : string;
@@ -1646,9 +1811,12 @@ begin
         nc_atomic_replace_file(temp_path, target_path);
         temp_path := '';
         remove_hash_cache_unlocked(normalized_path);
-        find_file_id_unlocked(normalized_path, true);
+        current_file_id := find_file_id_unlocked(normalized_path, true);
+        current_size_and_hash_unlocked(normalized_path, target_path,
+            restored_size, restored_hash);
         purge_old_versions_unlocked(normalized_path);
-        notify_change_unlocked(nc_library_file_upsert, normalized_path);
+        notify_change_unlocked(nc_library_file_upsert, normalized_path, '',
+            restored_size, restored_hash, current_file_id);
     finally
         if (temp_path <> '') and nc_path_exists(temp_path) then
         begin
@@ -1659,16 +1827,30 @@ begin
     end;
 end;
 
-function Tnc_file_library.delete_live_file_to_trash(relative_path : string) : string;
+function Tnc_file_library.delete_live_file_to_trash(relative_path : string;
+    expected_current_hash : string) : string;
 var
-    data_path : string;
     current_file_id : string;
+    data_path : string;
+    deleted_hash : string;
+    deleted_size : Int64;
+    deleted_unix : Int64;
     file_path : string;
     mapping_path : string;
     metadata_path : string;
+    normalized_expected : string;
     normalized_path : string;
     transaction_path : string;
 begin
+    normalized_expected := LowerCase(Trim(expected_current_hash));
+
+    if (normalized_expected <> '') and (normalized_expected <> '*') and
+        (not nc_is_sha256_hex(normalized_expected)) then
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'If-Match must contain a hexadecimal SHA-256 value or *.', 400);
+    end;
+
     f_lock.Acquire;
     try
         normalized_path := normalize_library_path_unlocked(relative_path);
@@ -1679,12 +1861,25 @@ begin
             nc_raise_error(nc_error_not_found, 'File not found.', 404);
         end;
 
+        current_size_and_hash_unlocked(normalized_path, file_path,
+            deleted_size, deleted_hash);
+
+        if (normalized_expected <> '') and (normalized_expected <> '*') and
+            (deleted_hash <> normalized_expected) then
+        begin
+            nc_raise_error(nc_error_conflict,
+                'The current file has changed.', 412);
+        end;
+
         current_file_id := find_file_id_unlocked(normalized_path, true);
         create_version_unlocked(normalized_path, false);
+        deleted_unix := DateTimeToUnix(Now, false);
         result := FormatDateTime('yyyymmddhhnnsszzz', LocalTimeToUniversal(Now)) +
             '-' + nc_make_unique_id;
-        data_path := nc_join_path(trash_path, result + '.data');
-        metadata_path := nc_join_path(trash_path, result + '.meta');
+        data_path := trash_data_path(result);
+        metadata_path := trash_meta_path(result);
+        nc_ensure_directory(ExtractFileDir(data_path));
+        nc_assert_path_has_no_links(ExtractFileDir(data_path));
         mapping_path := file_id_mapping_path_unlocked(normalized_path);
         transaction_path := nc_join_path(locks_path, nc_make_unique_id + '.txn');
         write_transaction_unlocked(transaction_path,
@@ -1696,7 +1891,9 @@ begin
         try
             nc_write_string_file_atomic(metadata_path, tmp_path,
                 'path=' + normalized_path + LineEnding +
-                'file_id=' + current_file_id + LineEnding);
+                'file_id=' + current_file_id + LineEnding +
+                'size=' + IntToStr(deleted_size) + LineEnding +
+                'deleted_unix=' + IntToStr(deleted_unix) + LineEnding);
             nc_atomic_move_file(file_path, data_path);
             remove_hash_cache_unlocked(normalized_path);
             purge_old_versions_unlocked(normalized_path);
@@ -1721,9 +1918,434 @@ begin
             remove_hash_cache_unlocked(normalized_path);
         end;
 
-        notify_change_unlocked(nc_library_file_delete,
-            normalized_path);
+        notify_change_unlocked(nc_library_file_delete, normalized_path, '',
+            deleted_size, deleted_hash, current_file_id);
     finally
+        f_lock.Release;
+    end;
+end;
+
+function nc_parse_trash_id_unix(const trash_id : string) : Int64;
+var
+    day_val : Integer;
+    hour_val : Integer;
+    minute_val : Integer;
+    month_val : Integer;
+    parsed_dt : TDateTime;
+    second_val : Integer;
+    year_val : Integer;
+begin
+    result := 0;
+
+    if (Length(trash_id) < 18) or (trash_id[18] <> '-') then
+    begin
+        exit;
+    end;
+
+    if TryStrToInt(Copy(trash_id, 1, 4), year_val) and
+        TryStrToInt(Copy(trash_id, 5, 2), month_val) and
+        TryStrToInt(Copy(trash_id, 7, 2), day_val) and
+        TryStrToInt(Copy(trash_id, 9, 2), hour_val) and
+        TryStrToInt(Copy(trash_id, 11, 2), minute_val) and
+        TryStrToInt(Copy(trash_id, 13, 2), second_val) and
+        TryEncodeDateTime(year_val, month_val, day_val, hour_val, minute_val,
+        second_val, 0, parsed_dt) then
+    begin
+        result := DateTimeToUnix(parsed_dt, true);
+    end;
+end;
+
+function Tnc_file_library.read_trash_entry_unlocked(trash_id : string;
+    out entry : Tnc_trash_entry) : Boolean;
+var
+    data_path : string;
+    data_stream : TFileStream;
+    metadata : TStringList;
+    metadata_path : string;
+    parsed_deleted : Int64;
+    parsed_size : Int64;
+begin
+    entry.trash_id := '';
+    entry.relative_path := '';
+    entry.file_id := '';
+    entry.size := 0;
+    entry.deleted_unix := 0;
+    result := false;
+    data_path := trash_data_path(trash_id);
+    metadata_path := trash_meta_path(trash_id);
+
+    if (not SysUtils.FileExists(metadata_path)) or
+        (not SysUtils.FileExists(data_path)) then
+    begin
+        exit;
+    end;
+
+    nc_assert_path_has_no_links(metadata_path);
+    nc_assert_path_has_no_links(data_path);
+    metadata := TStringList.Create;
+    try
+        metadata.LoadFromFile(metadata_path);
+        entry.trash_id := trash_id;
+        entry.relative_path := normalize_library_path_unlocked(
+            metadata.Values['path']);
+        entry.file_id := Trim(metadata.Values['file_id']);
+        validate_file_id_unlocked(entry.file_id);
+
+        if TryStrToInt64(Trim(metadata.Values['size']), parsed_size) and
+            (parsed_size >= 0) then
+        begin
+            entry.size := parsed_size;
+        end
+        else
+        begin
+            data_stream := TFileStream.Create(data_path,
+                fmOpenRead or fmShareDenyWrite);
+            try
+                entry.size := data_stream.Size;
+            finally
+                data_stream.Free;
+            end;
+        end;
+
+        if TryStrToInt64(Trim(metadata.Values['deleted_unix']),
+            parsed_deleted) and (parsed_deleted > 0) then
+        begin
+            entry.deleted_unix := parsed_deleted;
+        end
+        else
+        begin
+            entry.deleted_unix := nc_parse_trash_id_unix(trash_id);
+        end;
+
+        result := true;
+    finally
+        metadata.Free;
+    end;
+end;
+
+function Tnc_file_library.get_trash_entry(trash_id : string;
+    out entry : Tnc_trash_entry) : Boolean;
+begin
+    validate_trash_id(Trim(trash_id));
+    f_lock.Acquire;
+    try
+        result := read_trash_entry_unlocked(Trim(trash_id), entry);
+    finally
+        f_lock.Release;
+    end;
+end;
+
+function Tnc_file_library.list_trash_entries(
+    max_count : Integer) : Tnc_trash_entries;
+var
+    entry : Tnc_trash_entry;
+    ids : TStringList;
+    index : Integer;
+    level1_path : string;
+    level1_rec : TSearchRec;
+    level2_path : string;
+    level2_rec : TSearchRec;
+    entry_meta_path : string;
+    name_without_ext : string;
+    out_count : Integer;
+    search_rec : TSearchRec;
+begin
+    result := nil;
+    f_lock.Acquire;
+    try
+        nc_assert_path_has_no_links(trash_path);
+        ids := TStringList.Create;
+        try
+            ids.CaseSensitive := true;
+            ids.Sorted := false;
+
+            if FindFirst(IncludeTrailingPathDelimiter(trash_path) + '*',
+                faAnyFile, level1_rec) = 0 then
+            begin
+                try
+                    repeat
+                        if (level1_rec.Name = '.') or (level1_rec.Name = '..') then
+                        begin
+                            continue;
+                        end;
+
+                        level1_path := nc_join_path(trash_path, level1_rec.Name);
+
+                        if nc_path_is_link(level1_path) then
+                        begin
+                            nc_raise_error(nc_error_link_not_allowed,
+                                'A link was found in trash storage.');
+                        end;
+
+                        if ((level1_rec.Attr and faDirectory) = 0) or
+                            (not nc_is_hex_shard_segment(level1_rec.Name)) then
+                        begin
+                            continue;
+                        end;
+
+                        if FindFirst(IncludeTrailingPathDelimiter(level1_path) + '*',
+                            faAnyFile, level2_rec) = 0 then
+                        begin
+                            try
+                                repeat
+                                    if (level2_rec.Name = '.') or
+                                        (level2_rec.Name = '..') then
+                                    begin
+                                        continue;
+                                    end;
+
+                                    level2_path := nc_join_path(level1_path,
+                                        level2_rec.Name);
+
+                                    if nc_path_is_link(level2_path) then
+                                    begin
+                                        nc_raise_error(nc_error_link_not_allowed,
+                                            'A link was found in trash storage.');
+                                    end;
+
+                                    if ((level2_rec.Attr and faDirectory) = 0) or
+                                        (not nc_is_hex_shard_segment(level2_rec.Name)) then
+                                    begin
+                                        continue;
+                                    end;
+
+                                    if FindFirst(IncludeTrailingPathDelimiter(
+                                        level2_path) + '*.meta', faAnyFile,
+                                        search_rec) = 0 then
+                                    begin
+                                        try
+                                            repeat
+                                                entry_meta_path := nc_join_path(
+                                                    level2_path, search_rec.Name);
+
+                                                if nc_path_is_link(entry_meta_path) then
+                                                begin
+                                                    nc_raise_error(
+                                                        nc_error_link_not_allowed,
+                                                        'A link was found in trash storage.');
+                                                end;
+
+                                                if ((search_rec.Attr and
+                                                    faDirectory) <> 0) or
+                                                    (Length(search_rec.Name) <= 5) then
+                                                begin
+                                                    continue;
+                                                end;
+
+                                                if ids.Count >= max_count then
+                                                begin
+                                                    nc_raise_error(
+                                                        nc_error_listing_limit,
+                                                        'Trash entry count exceeds configured limit.',
+                                                        413);
+                                                end;
+
+                                                name_without_ext := Copy(
+                                                    search_rec.Name, 1,
+                                                    Length(search_rec.Name) - 5);
+                                                ids.Add(name_without_ext);
+                                            until FindNext(search_rec) <> 0;
+                                        finally
+                                            FindClose(search_rec);
+                                        end;
+                                    end;
+                                until FindNext(level2_rec) <> 0;
+                            finally
+                                FindClose(level2_rec);
+                            end;
+                        end;
+                    until FindNext(level1_rec) <> 0;
+                finally
+                    FindClose(level1_rec);
+                end;
+            end;
+
+            ids.Sort;
+            SetLength(result, ids.Count);
+            out_count := 0;
+
+            for index := ids.Count - 1 downto 0 do
+            begin
+                try
+                    validate_trash_id(ids[index]);
+
+                    if read_trash_entry_unlocked(ids[index], entry) then
+                    begin
+                        result[out_count] := entry;
+                        Inc(out_count);
+                    end;
+                except
+                    on err : Tnc_error do
+                    begin
+                        if err.code = nc_error_bad_request then
+                        begin
+                            continue;
+                        end;
+
+                        raise;
+                    end;
+                end;
+            end;
+
+            SetLength(result, out_count);
+        finally
+            ids.Free;
+        end;
+    finally
+        f_lock.Release;
+    end;
+end;
+
+function Tnc_file_library.restore_trash_entry(trash_id : string) : string;
+var
+    ancestor_physical : string;
+    ancestor_relative : string;
+    created_directories : TStringList;
+    data_path : string;
+    entry : Tnc_trash_entry;
+    existing_mapping : TStringList;
+    index : Integer;
+    mapped_path : string;
+    mapping_path : string;
+    metadata_path : string;
+    remaining_parent : string;
+    restored_hash : string;
+    restored_size : Int64;
+    segment : string;
+    separator_pos : Integer;
+    target_path : string;
+    transaction_path : string;
+begin
+    trash_id := Trim(trash_id);
+    validate_trash_id(trash_id);
+    f_lock.Acquire;
+    created_directories := TStringList.Create;
+    try
+        if not read_trash_entry_unlocked(trash_id, entry) then
+        begin
+            nc_raise_error(nc_error_not_found, 'Trash item not found.', 404);
+        end;
+
+        result := entry.relative_path;
+        target_path := live_file_path_unlocked(result);
+
+        if nc_path_exists(target_path) then
+        begin
+            nc_raise_error(nc_error_conflict,
+                'A file or directory already exists at the original path.',
+                409);
+        end;
+
+        mapping_path := file_id_mapping_path_unlocked(result);
+
+        if SysUtils.FileExists(mapping_path) then
+        begin
+            nc_assert_path_has_no_links(mapping_path);
+            existing_mapping := TStringList.Create;
+            try
+                existing_mapping.LoadFromFile(mapping_path);
+                mapped_path := Trim(existing_mapping.Values['path']);
+
+                if (mapped_path <> '') and
+                    nc_path_exists(live_file_path_unlocked(mapped_path)) then
+                begin
+                    nc_raise_error(nc_error_conflict,
+                        'Destination path conflicts with an existing file.',
+                        409);
+                end;
+            finally
+                existing_mapping.Free;
+            end;
+        end;
+
+        { Verify and recreate any missing parent directories cleanly before
+          moving the trashed file back into place. }
+        ancestor_relative := '';
+        remaining_parent := result;
+        separator_pos := Pos('/', remaining_parent);
+
+        while separator_pos > 0 do
+        begin
+            segment := Copy(remaining_parent, 1, separator_pos - 1);
+            Delete(remaining_parent, 1, separator_pos);
+
+            if ancestor_relative = '' then
+            begin
+                ancestor_relative := segment;
+            end
+            else
+            begin
+                ancestor_relative := ancestor_relative + '/' + segment;
+            end;
+
+            ancestor_physical := live_directory_path_unlocked(
+                ancestor_relative);
+
+            if not SysUtils.DirectoryExists(ancestor_physical) then
+            begin
+                if nc_path_exists(ancestor_physical) then
+                begin
+                    nc_raise_error(nc_error_conflict,
+                        'A file blocks an ancestor directory of the original path.',
+                        409);
+                end;
+
+                if create_live_directory_unlocked(ancestor_relative, true) then
+                begin
+                    created_directories.Add(ancestor_relative);
+                end;
+            end;
+
+            separator_pos := Pos('/', remaining_parent);
+        end;
+
+        data_path := trash_data_path(trash_id);
+        metadata_path := trash_meta_path(trash_id);
+        transaction_path := nc_join_path(locks_path,
+            nc_make_unique_id + '.txn');
+        write_transaction_unlocked(transaction_path,
+            'operation=restore_trash' + LineEnding +
+            'target_path=' + result + LineEnding +
+            'file_id=' + entry.file_id + LineEnding +
+            'trash_id=' + trash_id + LineEnding);
+
+        try
+            write_mapping_unlocked(result, entry.file_id);
+            nc_atomic_move_file(data_path, target_path);
+            current_size_and_hash_unlocked(result, target_path, restored_size,
+                restored_hash);
+
+            if nc_path_exists(metadata_path) then
+            begin
+                nc_delete_file_checked(metadata_path);
+            end;
+
+            nc_delete_file_checked(transaction_path);
+            RemoveDir(ExtractFileDir(metadata_path));
+            RemoveDir(ExtractFileDir(ExtractFileDir(metadata_path)));
+        except
+            recover_transaction_unlocked(transaction_path);
+
+            if (not SysUtils.FileExists(target_path)) or
+                SysUtils.FileExists(data_path) then
+            begin
+                raise;
+            end;
+
+            current_size_and_hash_unlocked(result, target_path, restored_size,
+                restored_hash);
+        end;
+
+        for index := 0 to created_directories.Count - 1 do
+        begin
+            notify_change_unlocked(nc_library_directory_upsert,
+                created_directories[index]);
+        end;
+
+        notify_change_unlocked(nc_library_file_upsert, result, '',
+            restored_size, restored_hash, entry.file_id);
+    finally
+        created_directories.Free;
         f_lock.Release;
     end;
 end;
@@ -1732,6 +2354,8 @@ procedure Tnc_file_library.move_live_file(source_relative_path : string;
     target_relative_path : string);
 var
     current_file_id : string;
+    moved_hash : string;
+    moved_size : Int64;
     source_mapping_path : string;
     source_path : string;
     source_relative : string;
@@ -1768,6 +2392,8 @@ begin
         end;
 
         current_file_id := find_file_id_unlocked(source_relative, true);
+        current_size_and_hash_unlocked(source_relative, source_path,
+            moved_size, moved_hash);
         ensure_parent_dir_unlocked(target_path);
         transaction_path := nc_join_path(locks_path, nc_make_unique_id + '.txn');
         write_transaction_unlocked(transaction_path,
@@ -1780,7 +2406,7 @@ begin
             write_mapping_unlocked(target_relative, current_file_id);
             nc_atomic_move_file(source_path, target_path);
             remove_hash_cache_unlocked(source_relative);
-            remove_hash_cache_unlocked(target_relative);
+            seed_hash_unlocked(target_relative, target_path, moved_hash);
 
             if (source_mapping_path <> target_mapping_path) and
                 nc_path_exists(source_mapping_path) then
@@ -1801,13 +2427,13 @@ begin
             { The file reached its destination, so the move counts as done
               and must still be published. }
             remove_hash_cache_unlocked(source_relative);
-            remove_hash_cache_unlocked(target_relative);
+            seed_hash_unlocked(target_relative, target_path, moved_hash);
         end;
 
-        notify_change_unlocked(nc_library_file_delete,
-            source_relative);
-        notify_change_unlocked(nc_library_file_upsert,
-            target_relative, source_relative);
+        notify_change_unlocked(nc_library_file_delete, source_relative, '',
+            moved_size, moved_hash, current_file_id);
+        notify_change_unlocked(nc_library_file_upsert, target_relative,
+            source_relative, moved_size, moved_hash, current_file_id);
     finally
         f_lock.Release;
     end;
@@ -2013,6 +2639,13 @@ begin
 
         if not SysUtils.DirectoryExists(directory_path) then
         begin
+            if nc_path_exists(directory_path) then
+            begin
+                nc_raise_error(nc_error_conflict,
+                    'A file or unsupported entry exists at the directory path.',
+                    409);
+            end;
+
             nc_raise_error(nc_error_not_found, 'Directory not found.', 404);
         end;
 

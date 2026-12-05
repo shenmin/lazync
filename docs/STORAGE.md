@@ -19,14 +19,22 @@ library_path/
     storage.json
     instance.meta
     users.json
+    hashes/
+      <2-hex-shard>.idx
     index/
-      <canonical-path-hash>.meta
+      <h1>/
+        <h2>/
+          <canonical-path-hash>.meta
     versions/
-      <immutable-file-id>/
-        <version-id>
+      <id1>/
+        <id2>/
+          <immutable-file-id>/
+            <version-id>
     trash/
-      <trash-id>.data
-      <trash-id>.meta
+      <s1>/
+        <s2>/
+          <trash-id>.data
+          <trash-id>.meta
     changes/
       epoch
       journal.bin
@@ -43,11 +51,19 @@ library_path/
 All directories must reside on one filesystem so rename-based commits remain
 atomic.
 
-`storage.json` records the explicit storage schema and the version/commit that
-first created it. A server refuses to open a library with a newer schema and
-also refuses an older schema that requires a migration it cannot perform. This
-check occurs after acquiring the library's exclusive process lock and before
-transaction recovery or requests. Back up this file with all other `.lazync`
+`storage.json` records the explicit storage schema (`storage_schema: 2`) and
+the version/commit that created or migrated it. In Schema `2`, `index/`,
+`versions/`, and `trash/` are sharded across two lowercase hexadecimal levels
+(`aa/bb/...`, 65,536 leaf buckets; for `trash/`, `<s1>/<s2>` are derived from
+the random suffix of `<timestamp>-<32-hex>` so deletions in the same second
+still fan out evenly), while `.lazync/hashes/<2-hex-shard>.idx` stores 256
+persistent SHA-256 cache shards. When opening a Schema `1` library, the server
+acquires `library.lock`, recovers any pending `.txn` move/delete journals
+against the flat layout, idempotently relocates flat `index/`, `versions/`, and
+`trash/` entries into their two-level shards, and atomically stamps
+`storage_schema: 2` (recording `migrated_from_schema: 1`) only after every
+entry has been migrated. A server refuses to open a library with a newer schema
+(`> 2`) or an unrecognized schema. Back up this file with all other `.lazync`
 metadata; never edit or remove it to bypass compatibility checks.
 
 `instance.meta` contains the stable 32-hex `instance_id` used to recognize this
@@ -93,8 +109,11 @@ client can reproduce an empty branch without waiting for a file to appear.
 Directory creation is idempotent and requires an existing parent. File and
 directory mutations append path-level events to the persistent change journal.
 A remotely deleted empty directory can therefore be removed safely by a client
-without inferring deletion from an incomplete listing. Local deletion and
-rename upload are still not implemented by the Windows client.
+without inferring deletion from an incomplete listing, and a client connected to
+a protocol-v2 server can delete synchronized files into `trash/` (preserving
+immutable identity for `/web/trash` restore) and remove emptied directories
+bottom-up. Local rename/move pairing is still not implemented by the Windows
+client.
 
 ## File Identity Index
 
@@ -142,8 +161,11 @@ be configured from 1 to 1000. Purging removes the oldest sorted version IDs.
 Resumable uploads have an atomic JSON manifest and an adjacent `.part` file
 under `.lazync/uploads`. Each sequential chunk is SHA-256 checked and flushed;
 only then is `received_bytes` advanced and the manifest atomically replaced.
-The session survives process restart. Sessions idle for more than seven days,
-invalid manifests, and orphan part files are removed by the upload manager.
+The session survives process restart. Sessions idle for more than configured
+`upload_session_retention_days` (`7` days by default, `1..365`), invalid
+manifests, and orphan part files are swept by the upload manager at startup,
+hourly during operation, and on administrator `POST /api/v1/uploads/maintenance`
+requests. Deleted files in `.lazync/trash` are never automatically purged.
 
 At commit, the complete part is streamed through a unique file under
 `.lazync/tmp`, flushed, and checked against the declared SHA-256. The existing
@@ -162,8 +184,11 @@ content again.
 
 `.lazync/changes/epoch` identifies one cursor namespace. `journal.bin` is a
 flushed append-only binary sequence of file and directory upsert/delete events.
-An interrupted final record is truncated to its last complete boundary during
-startup. Invalid interior records fail startup rather than being skipped.
+Startup builds an in-memory sequence-to-offset index (and compaction rebuilds
+it atomically) so `GET /api/v1/changes` seeks directly to the requested cursor
+instead of scanning from the start of the file. An interrupted final record is
+truncated to its last complete boundary during startup. Invalid interior records
+fail startup rather than being skipped.
 
 After 1,000,000 events, an atomic compaction retains the newest 500,000 while
 preserving their sequence numbers and epoch. A client cursor older than the
@@ -186,6 +211,10 @@ accepted:
   mapping.
 - A delete that did not move content restores the live mapping and removes
   incomplete trash metadata.
+- A completed trash restore repairs the live path mapping and removes residual
+  trash metadata.
+- A trash restore that did not move content restores the trash metadata and
+  removes any provisional live path mapping.
 
 After journal recovery, orphan regular files under `.lazync/tmp` are removed.
 Unexpected links or directories in temporary storage fail startup instead of
@@ -199,11 +228,14 @@ when both are missing.
 
 Delete-to-trash creates a final historical version, then moves the current
 content to an opaque `.data` object. The adjacent `.meta` file records the
-former logical path and immutable file ID.
+former logical path, immutable file ID, size, and deletion timestamp.
 
-Protocol version 1 returns the trash ID but does not expose listing, permanent
-deletion, or restore APIs. Backups must include trash if deleted-file recovery
-is required.
+The Web UI exposes permission-filtered trash listing and CSRF-protected restore
+(`/web/trash` and `/web/trash/restore`), advertised by the `trash_restore`
+server capability. Restoring a trashed item moves the `.data` file back to its
+original relative path and restores the saved immutable file ID mapping so all
+historical versions remain attached. Backups must include trash if deleted-file
+recovery is required.
 
 ## Locking And Concurrency
 
@@ -311,3 +343,13 @@ and removed only after success. Changing between LAN and WAN endpoints
 therefore keeps the same sync baseline. The binary store supports at most
 500,000 files and 500,000 directories; 300,000 files is the recommended
 operating range documented in [LIMITS.md](LIMITS.md).
+
+Alongside `state-<binding-id>.state`, the client persists
+`queue-<binding-id>.state` (`LAZYNC-QUEUE-1`), an atomically replaced binary
+snapshot of explicit work-queue items keyed by a deterministic 16-hex item ID
+(`kind` plus canonical relative path). It preserves `queued`, `backoff`,
+`conflict`, `cancelled`, and `ignored` items and their diagnostic messages
+across client restarts until the underlying local or remote file version
+changes. Any item interrupted in `transferring` returns to `queued` on startup,
+while resume byte offsets still come exclusively from server `received_bytes`
+(for uploads) and validated local ETag-bound `.part` files (for downloads).

@@ -1,7 +1,9 @@
 # Lazync HTTP API
 
-This document describes protocol version `1` as implemented by the current
-server.
+This document describes protocol version `2` as implemented by the current
+server. All endpoints remain under `/api/v1/*` and preserve backward
+compatibility with protocol version `1` clients; new features are advertised
+explicitly through `capabilities`.
 
 ## Transport And Authentication
 
@@ -25,6 +27,13 @@ Use HTTPS for every non-loopback connection. A reverse proxy may terminate TLS
 only when the backend server listens on loopback. API responses include
 `X-Request-ID`; include this value when reporting a server error.
 
+The server supports HTTP/1.1 persistent connections (`Keep-Alive`, up to 128
+requests per connection with a 15-second idle timeout) across API and Web
+routes unless the client sends `Connection: close` or a request framing/body
+error requires closing the socket. Sync clients reuse pooled TCP/TLS
+connections per worker thread to avoid repeated handshakes during multi-page
+listings and chunked transfers.
+
 The Web UI uses the same accounts through a form login and an `HttpOnly`,
 `SameSite=Strict` session cookie. Set `web_secure_cookie=1` when HTTPS is
 terminated by a reverse proxy, because the backend listener cannot otherwise
@@ -46,7 +55,7 @@ API errors use JSON:
 Internal errors return a generic message. Details and the same request ID are
 written to the server log.
 
-Common status codes are `400`, `401`, `403`, `404`, `405`, `409`, `413`,
+Common status codes are `400`, `401`, `403`, `404`, `405`, `409`, `412`, `413`,
 `422`, `429`, and `500`.
 
 ## Health
@@ -61,12 +70,20 @@ No authentication is required. Example response:
 {
   "status": "ok",
   "app": "Lazync",
-  "version": "0.1.0-dev.20261126",
+  "version": "0.1.0-dev.20261205",
   "build_commit": "0123456789abcdef0123456789abcdef01234567",
   "build_dirty": false,
-  "protocol_version": 1,
-  "storage_schema_version": 1,
-  "instance_id": "0123456789abcdef0123456789abcdef"
+  "protocol_version": 2,
+  "storage_schema_version": 2,
+  "instance_id": "0123456789abcdef0123456789abcdef",
+  "capabilities": [
+    "conditional_file_delete",
+    "empty_directory_delete",
+    "change_file_metadata",
+    "file_list_write_roots",
+    "trash_restore",
+    "upload_maintenance"
+  ]
 }
 ```
 
@@ -78,7 +95,9 @@ response intentionally does not expose storage paths or configuration.
 identify the exact build; official packages must have a known commit and
 `build_dirty: false`. `protocol_version` describes HTTP compatibility, while
 `storage_schema_version` describes the on-disk library format. They advance
-independently.
+independently. `capabilities` lists server protocol features so clients can
+verify support before enabling operations such as conditional file deletion
+(protocol version `1` servers ignore `If-Match` on `DELETE`).
 
 ## Login
 
@@ -100,8 +119,16 @@ Successful response:
   "account_id": "fedcba9876543210fedcba9876543210",
   "username": "alice",
   "administrator": false,
-  "server_version": "0.1.0-dev.20261126",
-  "protocol_version": 1
+  "server_version": "0.1.0-dev.20261205",
+  "protocol_version": 2,
+  "capabilities": [
+    "conditional_file_delete",
+    "empty_directory_delete",
+    "change_file_metadata",
+    "file_list_write_roots",
+    "trash_restore",
+    "upload_maintenance"
+  ]
 }
 ```
 
@@ -135,14 +162,22 @@ Validates and refreshes the idle session and returns its account context:
 ```json
 {
   "ok": true,
-  "server_version": "0.1.0-dev.20261126",
-  "protocol_version": 1,
+  "server_version": "0.1.0-dev.20261205",
+  "protocol_version": 2,
   "https": true,
   "instance_id": "0123456789abcdef0123456789abcdef",
   "account_id": "fedcba9876543210fedcba9876543210",
   "username": "alice",
   "administrator": false,
-  "expires_unix": 1785600000
+  "expires_unix": 1785600000,
+  "capabilities": [
+    "conditional_file_delete",
+    "empty_directory_delete",
+    "change_file_metadata",
+    "file_list_write_roots",
+    "trash_restore",
+    "upload_maintenance"
+  ]
 }
 ```
 
@@ -279,6 +314,7 @@ Example:
   "total": 1,
   "sync_scope_version": 1,
   "read_roots": ["*"],
+  "write_roots": ["*"],
   "files": [
     {
       "path": "Documents/readme.txt",
@@ -312,6 +348,7 @@ replaces `offset` with the request's `after`, the next cursor and `has_more`:
   "total": 5210,
   "sync_scope_version": 1,
   "read_roots": ["*"],
+  "write_roots": ["*"],
   "files": [ ... ]
 }
 ```
@@ -325,10 +362,12 @@ are deleted while the page is read.
 
 `sync_scope_version: 1` declares that the paginated result is complete for the
 listed `read_roots`. A regular account receives its normalized readable grant
-roots; an administrator receives `*`. Sync clients use this scope to distinguish
+roots in `read_roots` and its writable grant roots in `write_roots`; an
+administrator receives `*` in both. Sync clients use `read_roots` to distinguish
 a deleted file from a file that merely became invisible after a permission
-change. They still confirm a missing path through the metadata endpoint before
-deleting local content.
+change, and `write_roots` to know which subtrees permit mutations. They still
+confirm a missing path through the metadata endpoint before deleting local
+content.
 
 ## Browse Directory
 
@@ -422,15 +461,23 @@ even though the current representation is `<32-hex epoch>:<sequence>`.
       "sequence": 42,
       "path": "Documents/readme.txt",
       "entry_type": "file",
-      "action": "upsert"
+      "action": "upsert",
+      "size": 125,
+      "sha256": "LOWERCASE_SHA256",
+      "file_id": "0123456789abcdef0123456789abcdef"
     }
   ]
 }
 ```
 
-`entry_type` is `file` or `directory`; `action` is `upsert` or `delete`. A file
-move is represented by a delete for the old path followed by an upsert for the
-new path. Events outside the account's visible read scope are omitted, while
+`entry_type` is `file` or `directory`; `action` is `upsert` or `delete`. File
+events written by protocol version `2` servers include `size`, `sha256`, and
+the 32-hex immutable `file_id`, allowing clients to reconcile their own upload
+echoes or schedule downloads without an extra metadata request (legacy journal
+records written before an upgrade omit those three fields, and clients fall back
+to `GET /api/v1/files/metadata`). A file move is represented by a delete for the
+old path followed by an upsert for the new path, both carrying the same
+`file_id`. Events outside the account's visible read scope are omitted, while
 the returned cursor still advances past them.
 
 An absent, malformed, foreign, future, or expired cursor returns HTTP `200`
@@ -471,9 +518,29 @@ A file or unsupported filesystem entry at the same path returns `409`.
 }
 ```
 
-Protocol version 1 has no public directory-delete API. The Web UI may delete an
-empty directory, which emits a change event. The Windows client removes the
-corresponding local directory only if it was synchronized and is still empty.
+## Delete Empty Directory
+
+```http
+DELETE /api/v1/directories?path=Documents%2FEmpty%20folder
+Authorization: Bearer SESSION_TOKEN
+```
+
+The caller needs write access to `path` and the directory must be empty.
+Deleting the library root is rejected with `400`. A missing directory returns
+`404`; a non-empty directory or a file at the same path returns `409`. Success
+returns HTTP `200`:
+
+```json
+{
+  "ok": true,
+  "path": "Documents/Empty folder",
+  "deleted": true
+}
+```
+
+Deleting an empty directory appends a directory-delete event to the change
+journal. The Windows client removes a remotely deleted directory only if it was
+synchronized and is still empty.
 
 ## Get File Metadata
 
@@ -595,10 +662,49 @@ versioned atomic file commit. It returns file metadata with `201` for a create
 or `200` for an overwrite. Cancel deletes the manifest and partial content.
 
 Sessions and partial bytes survive a server restart. Idle sessions expire after
-seven days and the server admits at most 1,024 active sessions. If a commit
-succeeded but its response was lost, a repeated start recognizes the matching
-live size and SHA-256, reports all bytes received, and allows a no-op commit
-without retransmitting the file.
+configured `upload_session_retention_days` (`7` days by default, `1..365`), and
+the server sweeps expired sessions, corrupt manifests, and orphan `.part` files
+at startup and hourly while admitting at most 1,024 active sessions. Deleted
+files in Web Trash (`/web/trash`) are never purged by upload-session
+maintenance. If a commit succeeded but its response was lost, a repeated start
+recognizes the matching live size and SHA-256, reports all bytes received, and
+allows a no-op commit without retransmitting the file.
+
+### Upload Session Maintenance
+
+Inspect upload-session retention counters or trigger an immediate cleanup sweep
+with an administrator session (`upload_maintenance` capability):
+
+```http
+GET  /api/v1/uploads/maintenance
+POST /api/v1/uploads/maintenance
+Authorization: Bearer ADMIN_SESSION_TOKEN
+```
+
+Non-administrator sessions receive `403 forbidden`; methods other than `GET`
+and `POST` receive `405`. `GET` returns the configured retention window and
+cumulative counters since server startup:
+
+```json
+{
+  "ok": true,
+  "retention_days": 7,
+  "retention_seconds": 604800,
+  "active_sessions": 1,
+  "active_received_bytes": 8388608,
+  "expired_cleaned_total": 0,
+  "corrupt_cleaned_total": 0,
+  "cancelled_total": 2,
+  "orphan_parts_cleaned_total": 0,
+  "reclaimed_bytes_total": 16777216,
+  "last_cleanup_unix": 1785600000
+}
+```
+
+`POST` runs an immediate expired-session and orphan-part sweep before returning
+the same fields plus the single-sweep deltas `swept_expired`,
+`swept_orphan_parts`, and `swept_reclaimed_bytes`. Active, unexpired upload
+sessions and Web Trash items remain untouched.
 
 ## Compatibility Whole-File Upload
 
@@ -655,11 +761,20 @@ absent. A move preserves the immutable file identity and all version history.
 ```http
 DELETE /api/v1/files/content?path=Documents%2Freadme.txt
 Authorization: Bearer SESSION_TOKEN
+If-Match: "EXPECTED_CURRENT_SHA256"
 ```
 
 The server creates a historical version, moves the live content into internal
-trash, and returns an opaque `trash_id`. There is no public trash restore API in
-protocol version 1.
+trash, and returns an opaque `trash_id`.
+
+`If-Match` is optional. When omitted, an existing file is deleted
+unconditionally. When present, the header must contain `*` or one strong quoted
+or unquoted hexadecimal SHA-256; empty, weak (`W/`), or malformed values return
+`400`, and `If-None-Match` is rejected with `400`. If the live file's current
+SHA-256 differs from `If-Match`, the server returns `412` without modifying or
+deleting the file. Missing files return `404`. Because protocol version `1`
+servers ignored `If-Match` on `DELETE`, sync clients must verify the
+`conditional_file_delete` capability before propagating local deletions.
 
 ## List Versions
 
@@ -698,6 +813,8 @@ POST /web/files/create-directory?lang=en|zh
 POST /web/files/delete?lang=en|zh
 GET  /web/files/history?path=...&lang=en|zh
 POST /web/files/restore-version?lang=en|zh
+GET  /web/trash?lang=en|zh
+POST /web/trash/restore?lang=en|zh
 GET  /web/admin/users?lang=en|zh
 POST /web/admin/users/create?lang=en|zh
 GET  /web/admin/users/edit?username=...&lang=en|zh
@@ -723,6 +840,14 @@ explicit; replacement creates a historical version. Directory creation uses
 `kind=file|directory`; files follow the normal version/trash path and a
 directory must be empty.
 
+The trash page (`/web/trash`) lists deleted files within the signed-in
+account's readable directory grants in reverse chronological order. Accounts
+with write access to an item's original path may restore it via
+`POST /web/trash/restore` (`trash_id` and `csrf_token`), which recreates any
+missing parent directories, restores the file's immutable identity and version
+history, and appends normal change-journal events. If a live file or directory
+already exists at the original path, restore returns `409`.
+
 ## Current Protocol Limits
 
 - Desktop resumable transfers accept files through configured
@@ -746,7 +871,9 @@ directory must be empty.
   There is not yet a device/session inventory or selective revocation UI.
 - The change feed has path-level tombstones but no batch mutation API. The
   client periodically reconciles full scoped lists to cover permission changes,
-  expired cursors, watcher overflow, and offline edits. Local deletion and
-  rename propagation remain disabled; remote deletions are applied only when
+  expired cursors, watcher overflow, and offline edits. Local file and empty
+  directory deletions propagate conditionally when the server advertises the
+  protocol-v2 deletion and trash-restore capabilities; local rename/move
+  pairing is not implemented yet, and remote deletions are applied only when
   the local item still matches synchronized state.
 - The server is intended to be the exclusive writer of its managed library.

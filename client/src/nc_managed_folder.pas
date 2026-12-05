@@ -15,6 +15,8 @@ procedure nc_unbind_managed_folder(folder_path : string; instance_id : string;
     account_id : string; binding_id : string);
 procedure nc_require_managed_binding(folder_path : string;
     instance_id : string; account_id : string; binding_id : string);
+procedure nc_verify_managed_binding(folder_path : string;
+    instance_id : string; account_id : string; binding_id : string);
 procedure nc_remove_managed_folder_icon(folder_path : string);
 
 implementation
@@ -130,19 +132,11 @@ begin
     end;
 end;
 
-function nc_desktop_ini_owned(file_path : string) : Boolean;
+function nc_read_desktop_ini_lower(file_path : string) : string;
 var
     content : RawByteString;
-    text : string;
     unicode_text : UnicodeString;
 begin
-    result := false;
-
-    if not FileExists(file_path) then
-    begin
-        exit;
-    end;
-
     content := nc_read_limited_file(file_path, nc_desktop_ini_max_bytes);
 
     if (Length(content) >= 2) and (content[1] = #$ff) and
@@ -156,17 +150,48 @@ begin
                 Length(unicode_text) * SizeOf(WideChar));
         end;
 
-        text := UTF8Encode(unicode_text);
+        result := LowerCase(UTF8Encode(unicode_text));
     end
     else
     begin
-        text := string(content);
+        result := LowerCase(string(content));
+    end;
+end;
+
+function nc_desktop_ini_owned(file_path : string) : Boolean;
+var
+    text : string;
+begin
+    result := false;
+
+    if not FileExists(file_path) then
+    begin
+        exit;
     end;
 
-    text := LowerCase(text);
+    text := nc_read_desktop_ini_lower(file_path);
     result := (Pos('lazyncmanagedfolder=1', text) > 0) and
         (Pos('iconfile=.lazync-client\lazync-folder', text) > 0) and
         (Pos('.ico', text) > 0);
+end;
+
+function nc_desktop_ini_up_to_date(file_path : string; icon_file_name : string;
+    icon_path : string) : Boolean;
+var
+    text : string;
+begin
+    result := false;
+
+    if not FileExists(file_path) then
+    begin
+        exit;
+    end;
+
+    text := nc_read_desktop_ini_lower(file_path);
+    result := (Pos('lazyncmanagedfolder=1', text) > 0) and
+        (Pos('iconfile=.lazync-client\' + LowerCase(icon_file_name),
+        text) > 0) and
+        (Pos('iconresource=' + LowerCase(icon_path) + ',0', text) > 0);
 end;
 
 function nc_folder_icon_file_name(icon_content : RawByteString) : string;
@@ -214,10 +239,24 @@ begin
     end;
 end;
 
+function nc_path_has_attributes(path : string; required_attributes : DWord;
+    forbidden_attributes : DWord) : Boolean;
+var
+    attributes : DWord;
+    wide_path : UnicodeString;
+begin
+    wide_path := UTF8Decode(path);
+    attributes := GetFileAttributesW(PWideChar(wide_path));
+    result := (attributes <> INVALID_FILE_ATTRIBUTES) and
+        ((attributes and required_attributes) = required_attributes) and
+        ((attributes and forbidden_attributes) = 0);
+end;
+
 procedure nc_set_path_attributes(path : string; add_attributes : DWord;
     remove_attributes : DWord);
 var
     attributes : DWord;
+    updated : DWord;
     wide_path : UnicodeString;
 begin
     wide_path := UTF8Decode(path);
@@ -228,22 +267,27 @@ begin
         raise Exception.Create('Unable to read managed folder attributes.');
     end;
 
-    attributes := (attributes or add_attributes) and
-        (not remove_attributes);
+    updated := (attributes or add_attributes) and (not remove_attributes);
 
-    if not SetFileAttributesW(PWideChar(wide_path), attributes) then
+    if updated = attributes then
+    begin
+        exit;
+    end;
+
+    if not SetFileAttributesW(PWideChar(wide_path), updated) then
     begin
         raise Exception.Create('Unable to update managed folder attributes.');
     end;
 end;
 
 function nc_remove_generated_folder_icons(marker_dir : string;
-    keep_file_name : string) : Boolean;
+    keep_file_name : string; out removed_any : Boolean) : Boolean;
 var
     icon_path : string;
     search_rec : TSearchRec;
 begin
     result := false;
+    removed_any := false;
 
     if (not DirectoryExists(marker_dir)) or
         (FindFirst(IncludeTrailingPathDelimiter(marker_dir) +
@@ -273,7 +317,10 @@ begin
                 nc_set_path_attributes(icon_path, 0,
                     FILE_ATTRIBUTE_READONLY or FILE_ATTRIBUTE_HIDDEN or
                     FILE_ATTRIBUTE_SYSTEM);
-                SysUtils.DeleteFile(icon_path);
+                if SysUtils.DeleteFile(icon_path) then
+                begin
+                    removed_any := true;
+                end;
             except
                 // A stale cached icon is harmless and can be retried later.
             end;
@@ -306,14 +353,18 @@ end;
 
 procedure nc_apply_managed_folder_icon(folder_path : string);
 var
+    attrs_changed : Boolean;
+    desktop_changed : Boolean;
     desktop_content : RawByteString;
     desktop_path : string;
     existing_content : RawByteString;
+    icon_changed : Boolean;
     icon_content : RawByteString;
     icon_file_name : string;
     icon_path : string;
     marker_dir : string;
     source_path : string;
+    stale_removed : Boolean;
 begin
     try
         folder_path := ExpandFileName(Trim(folder_path));
@@ -346,7 +397,9 @@ begin
                 nc_folder_icon_max_bytes);
         end;
 
-        if existing_content <> icon_content then
+        icon_changed := existing_content <> icon_content;
+
+        if icon_changed then
         begin
             if FileExists(icon_path) then
             begin
@@ -358,17 +411,14 @@ begin
             nc_write_string_file_atomic(icon_path, marker_dir, icon_content);
         end;
 
-        desktop_content := nc_desktop_ini_content(icon_file_name, icon_path);
-        existing_content := '';
+        desktop_changed := not nc_desktop_ini_up_to_date(desktop_path,
+            icon_file_name, icon_path);
 
-        if FileExists(desktop_path) then
+        if desktop_changed then
         begin
-            existing_content := nc_read_limited_file(desktop_path,
-                nc_desktop_ini_max_bytes);
-        end;
+            desktop_content := nc_desktop_ini_content(icon_file_name,
+                icon_path);
 
-        if existing_content <> desktop_content then
-        begin
             if FileExists(desktop_path) then
             begin
                 nc_set_path_attributes(desktop_path, 0,
@@ -380,6 +430,23 @@ begin
                 desktop_content);
         end;
 
+        attrs_changed := (not nc_path_has_attributes(icon_path,
+            FILE_ATTRIBUTE_HIDDEN or FILE_ATTRIBUTE_SYSTEM,
+            FILE_ATTRIBUTE_READONLY)) or
+            (not nc_path_has_attributes(desktop_path,
+            FILE_ATTRIBUTE_HIDDEN or FILE_ATTRIBUTE_SYSTEM,
+            FILE_ATTRIBUTE_READONLY)) or
+            (not nc_path_has_attributes(folder_path,
+            FILE_ATTRIBUTE_READONLY, 0));
+        nc_remove_generated_folder_icons(marker_dir, icon_file_name,
+            stale_removed);
+
+        if (not icon_changed) and (not desktop_changed) and
+            (not attrs_changed) and (not stale_removed) then
+        begin
+            exit;
+        end;
+
         nc_set_path_attributes(icon_path,
             FILE_ATTRIBUTE_HIDDEN or FILE_ATTRIBUTE_SYSTEM,
             FILE_ATTRIBUTE_READONLY);
@@ -387,8 +454,12 @@ begin
             FILE_ATTRIBUTE_HIDDEN or FILE_ATTRIBUTE_SYSTEM,
             FILE_ATTRIBUTE_READONLY);
         nc_set_path_attributes(folder_path, FILE_ATTRIBUTE_READONLY, 0);
-        nc_set_shell_folder_icon(folder_path, icon_path);
-        nc_remove_generated_folder_icons(marker_dir, icon_file_name);
+
+        if icon_changed or desktop_changed then
+        begin
+            nc_set_shell_folder_icon(folder_path, icon_path);
+        end;
+
         nc_notify_folder_icon(folder_path);
     except
         // Folder artwork is cosmetic and must never block synchronization.
@@ -401,6 +472,7 @@ var
     desktop_path : string;
     had_icon : Boolean;
     marker_dir : string;
+    stale_removed : Boolean;
 begin
     try
         folder_path := ExpandFileName(Trim(folder_path));
@@ -417,7 +489,8 @@ begin
             SysUtils.DeleteFile(desktop_path);
         end;
 
-        had_icon := nc_remove_generated_folder_icons(marker_dir, '');
+        had_icon := nc_remove_generated_folder_icons(marker_dir, '',
+            stale_removed);
 
         if desktop_owned then
         begin
@@ -837,6 +910,57 @@ begin
 
     nc_hide_marker_directory(folder_path);
     nc_apply_managed_folder_icon(folder_path);
+end;
+
+procedure nc_verify_managed_binding(folder_path : string;
+    instance_id : string; account_id : string; binding_id : string);
+var
+    marker : Tnc_managed_marker;
+    marker_dir : string;
+    marker_file : string;
+begin
+    folder_path := ExpandFileName(Trim(folder_path));
+
+    if not DirectoryExists(folder_path) then
+    begin
+        raise Tnc_error.create('folder_binding_missing',
+            'The configured Lazync folder binding is missing.', 409);
+    end;
+
+    nc_assert_path_has_no_links(folder_path);
+    marker_dir := nc_marker_directory(folder_path);
+
+    if not DirectoryExists(marker_dir) then
+    begin
+        raise Tnc_error.create('folder_binding_missing',
+            'The configured Lazync folder binding is missing.', 409);
+    end;
+
+    nc_assert_path_has_no_links(marker_dir);
+
+    if Trim(binding_id) = '' then
+    begin
+        exit;
+    end;
+
+    marker_file := nc_marker_file(folder_path);
+
+    if not FileExists(marker_file) then
+    begin
+        raise Tnc_error.create('folder_binding_missing',
+            'The configured Lazync folder binding is missing.', 409);
+    end;
+
+    marker := nc_read_managed_marker(marker_file);
+
+    if (marker.format_version <> 2) or (not marker.active) or
+        (marker.instance_id <> LowerCase(Trim(instance_id))) or
+        (marker.account_id <> LowerCase(Trim(account_id))) or
+        (marker.binding_id <> LowerCase(Trim(binding_id))) then
+    begin
+        raise Tnc_error.create('folder_binding_mismatch',
+            'The configured Lazync folder binding does not match.', 409);
+    end;
 end;
 
 end.

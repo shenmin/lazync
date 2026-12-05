@@ -19,6 +19,8 @@ function nc_render_files_page(lang : string; current_directory : string;
     const context : Tnc_auth_context) : string;
 function nc_render_history_page(lang : string; relative_path : string;
     versions : TStrings; const context : Tnc_auth_context) : string;
+function nc_render_trash_page(lang : string; const entries : Tnc_trash_entries;
+    restored_path : string; const context : Tnc_auth_context) : string;
 function nc_render_users_page(lang : string; const users : Tnc_auth_user_infos;
     const context : Tnc_auth_context;
     managed_admin_username : string) : string;
@@ -144,25 +146,38 @@ function nc_header(lang : string; const context : Tnc_auth_context;
     active_page : string) : string;
 var
     files_class : string;
+    lang_base : string;
+    trash_class : string;
     users_class : string;
 begin
     files_class := '';
+    trash_class := '';
     users_class := '';
+    lang_base := '/web/files';
 
     if active_page = 'files' then
     begin
         files_class := ' class="active"';
     end
+    else if active_page = 'trash' then
+    begin
+        trash_class := ' class="active"';
+        lang_base := '/web/trash';
+    end
     else if active_page = 'users' then
     begin
         users_class := ' class="active"';
+        lang_base := '/web/admin/users';
     end;
 
     result := '<header><div class="bar"><a href="/web/files?lang=' +
         HTTPEncode(lang) + '" aria-label="Lazync">' + nc_brand_svg +
         '</a><nav class="nav"><a' + files_class +
         ' href="/web/files?lang=' + HTTPEncode(lang) + '">' +
-        nc_web_text(lang, 'Files', '&#25991;&#20214;') + '</a>';
+        nc_web_text(lang, 'Files', '&#25991;&#20214;') + '</a>' +
+        '<a' + trash_class + ' href="/web/trash?lang=' + HTTPEncode(lang) +
+        '">' + nc_web_text(lang, 'Trash', '&#22238;&#25910;&#31449;') +
+        '</a>';
 
     if context.administrator then
     begin
@@ -171,8 +186,8 @@ begin
             nc_web_text(lang, 'Users', '&#29992;&#25143;') + '</a>';
     end;
 
-    result := result + '<a href="/web/files?lang=en">EN</a>' +
-        '<a href="/web/files?lang=zh">&#20013;&#25991;</a>' +
+    result := result + '<a href="' + lang_base + '?lang=en">EN</a>' +
+        '<a href="' + lang_base + '?lang=zh">&#20013;&#25991;</a>' +
         '<span class="nav-user muted">' + nc_html_escape(context.username) +
         '</span><form method="post" action="/web/logout?lang=' +
         HTTPEncode(lang) + '"><input type="hidden" name="csrf_token" value="' +
@@ -495,6 +510,94 @@ begin
 
     body := body + '</tbody></table></div></main>';
     result := nc_web_document('Lazync History', lang, body);
+end;
+
+function nc_render_trash_page(lang : string; const entries : Tnc_trash_entries;
+    restored_path : string; const context : Tnc_auth_context) : string;
+var
+    body : string;
+    can_restore : Boolean;
+    deleted_text : string;
+    index : Integer;
+begin
+    body := nc_header(lang, context, 'trash') +
+        '<main><div class="page-head"><div><h1>' +
+        nc_web_text(lang, 'Trash', '&#22238;&#25910;&#31449;') +
+        '</h1><p class="muted">' + nc_web_text(lang,
+        'View and restore deleted files while preserving file identity and version history.',
+        '&#26597;&#30475;&#24182;&#24674;&#22797;&#24050;&#21024;&#38500;&#30340;&#25991;&#20214;&#65292;&#24674;&#22797;&#21518;&#20445;&#30041;&#21407;&#26377;&#25991;&#20214;&#36523;&#20221;&#19982;&#21382;&#21490;&#29256;&#26412;&#12290;') +
+        '</p></div><a class="button" href="/web/files?lang=' +
+        HTTPEncode(lang) + '">' + nc_web_text(lang, 'Back to files',
+        '&#36820;&#22238;&#25991;&#20214;') + '</a></div>';
+
+    if restored_path <> '' then
+    begin
+        body := body + '<p class="notice">' + nc_web_text(lang,
+            'Restored file: ',
+            '&#24050;&#24674;&#22797;&#25991;&#20214;&#65306;') +
+            '<span class="path">' + nc_html_escape(restored_path) +
+            '</span></p>';
+    end;
+
+    body := body + '<div class="table-wrap"><table><thead><tr><th>' +
+        nc_web_text(lang, 'Original path', '&#21407;&#36335;&#24452;') +
+        '</th><th class="hide-mobile">' + nc_web_text(lang, 'Deleted',
+        '&#21024;&#38500;&#26102;&#38388;') + '</th><th>' +
+        nc_web_text(lang, 'Size', '&#22823;&#23567;') + '</th><th>' +
+        nc_web_text(lang, 'Action', '&#25805;&#20316;') +
+        '</th></tr></thead><tbody>';
+
+    for index := 0 to Length(entries) - 1 do
+    begin
+        if entries[index].deleted_unix > 0 then
+        begin
+            deleted_text := FormatDateTime('yyyy-mm-dd hh:nn',
+                UnixToDateTime(entries[index].deleted_unix, false));
+        end
+        else
+        begin
+            deleted_text := '-';
+        end;
+
+        can_restore := nc_auth_path_allowed(context,
+            entries[index].relative_path, true);
+        body := body + '<tr><td><div class="entry-name"><span class="entry-icon file" aria-hidden="true"></span><span class="path">' +
+            nc_html_escape(entries[index].relative_path) +
+            '</span></div></td><td class="hide-mobile num">' + deleted_text +
+            '</td><td class="num">' + nc_format_size(entries[index].size) +
+            '</td><td><div class="row-actions">';
+
+        if can_restore then
+        begin
+            body := body + '<form data-busy-label="' + nc_web_text(lang,
+                'Restoring...', '&#27491;&#22312;&#24674;&#22797;...') +
+                '" method="post" action="/web/trash/restore?lang=' +
+                HTTPEncode(lang) + '"><input type="hidden" name="csrf_token" value="' +
+                nc_html_escape(context.csrf_token) +
+                '"><input type="hidden" name="trash_id" value="' +
+                nc_html_escape(entries[index].trash_id) +
+                '"><button type="submit">' + nc_web_text(lang, 'Restore',
+                '&#24674;&#22797;') + '</button></form>';
+        end
+        else
+        begin
+            body := body + '<span class="muted">' + nc_web_text(lang,
+                'Read only', '&#21482;&#35835;') + '</span>';
+        end;
+
+        body := body + '</div></td></tr>';
+    end;
+
+    if Length(entries) = 0 then
+    begin
+        body := body + '<tr><td colspan="4" class="empty">' +
+            nc_web_text(lang, 'Trash is empty.',
+            '&#22238;&#25910;&#31449;&#20026;&#31354;&#12290;') +
+            '</td></tr>';
+    end;
+
+    body := body + '</tbody></table></div></main>';
+    result := nc_web_document('Lazync Trash', lang, body);
 end;
 
 function nc_grants_summary(lang : string; const grants : Tnc_auth_grants) : string;

@@ -9,7 +9,11 @@ uses
     Classes,
     SyncObjs,
     nc_file_library,
-    nc_hash;
+    nc_hash,
+    nc_string_map;
+
+const
+    nc_default_upload_retention_seconds = Int64(7) * 24 * 60 * 60;
 
 type
     Tnc_upload_status = record
@@ -25,33 +29,61 @@ type
         updated_unix : Int64;
     end;
 
+    Tnc_upload_maintenance_status = record
+        retention_seconds : Int64;
+        active_sessions : Integer;
+        active_received_bytes : Int64;
+        expired_cleaned_total : Int64;
+        corrupt_cleaned_total : Int64;
+        cancelled_total : Int64;
+        orphan_parts_cleaned_total : Int64;
+        reclaimed_bytes_total : Int64;
+        last_cleanup_unix : Int64;
+    end;
+
     Tnc_upload_manager = class
     private
+        f_cancelled_total : Int64;
+        f_corrupt_cleaned_total : Int64;
+        f_expired_cleaned_total : Int64;
+        f_last_cleanup_unix : Int64;
         f_library : Tnc_file_library;
         f_lock : TCriticalSection;
         f_max_chunk_bytes : Int64;
         f_max_file_bytes : Int64;
-        f_sessions : TStringList;
+        f_orphan_parts_cleaned_total : Int64;
+        f_reclaimed_bytes_total : Int64;
+        f_retention_seconds : Int64;
+        f_sessions : Tnc_string_map;
         f_uploads_path : string;
-        procedure cleanup_orphan_parts_unlocked;
-        procedure cleanup_stale_sessions_unlocked(now_unix : Int64);
+        function build_maintenance_status_unlocked : Tnc_upload_maintenance_status;
+        procedure cleanup_orphan_parts_unlocked(out cleaned_count : Int64;
+            out reclaimed_bytes : Int64);
+        procedure cleanup_stale_sessions_unlocked(now_unix : Int64;
+            out cleaned_count : Int64; out reclaimed_bytes : Int64);
         function find_session_unlocked(upload_id : string) : TObject;
         procedure free_sessions_unlocked;
         function load_session_unlocked(upload_id : string;
-            now_unix : Int64) : TObject;
+            now_unix : Int64; out was_expired : Boolean) : TObject;
         procedure load_sessions_unlocked;
         function manifest_path_unlocked(upload_id : string) : string;
         function part_path_unlocked(upload_id : string) : string;
-        procedure remove_session_unlocked(index : Integer);
+        function remove_session_at_unlocked(index : Integer) : Int64;
+        function remove_session_by_id_unlocked(upload_id : string) : Int64;
         procedure save_session_unlocked(session_object : TObject);
         function session_status_unlocked(session_object : TObject) : Tnc_upload_status;
         procedure validate_owner_unlocked(session_object : TObject;
             account_id : string);
     public
         constructor create(file_library : Tnc_file_library;
-            max_file_bytes : Int64; max_chunk_bytes : Int64);
+            max_file_bytes : Int64; max_chunk_bytes : Int64;
+            retention_seconds : Int64 = nc_default_upload_retention_seconds);
         destructor destroy; override;
         procedure initialize;
+        function get_maintenance_status : Tnc_upload_maintenance_status;
+        function run_maintenance(force_sweep : Boolean;
+            out swept_expired : Int64; out swept_orphans : Int64;
+            out swept_reclaimed_bytes : Int64) : Tnc_upload_maintenance_status;
         function start_upload(account_id : string; relative_path : string;
             size : Int64; content_hash : string;
             expected_current_hash : string;
@@ -66,6 +98,7 @@ type
         procedure cancel_upload(account_id : string; upload_id : string);
 
         property uploads_path : string read f_uploads_path;
+        property retention_seconds : Int64 read f_retention_seconds;
     end;
 
 implementation
@@ -85,7 +118,7 @@ const
     nc_upload_manifest_format = 2;
     nc_max_active_uploads = 1024;
     nc_max_upload_manifest_bytes = 65536;
-    nc_upload_stale_seconds = Int64(7) * 24 * 60 * 60;
+    nc_upload_maintenance_interval_seconds = 60;
 
 type
     Tnc_upload_session = class
@@ -115,8 +148,32 @@ begin
     end;
 end;
 
+function nc_part_file_size(const path : string) : Int64;
+var
+    stream : TFileStream;
+begin
+    result := 0;
+
+    if not FileExists(path) then
+    begin
+        exit;
+    end;
+
+    try
+        stream := TFileStream.Create(path, fmOpenRead or fmShareDenyNone);
+        try
+            result := stream.Size;
+        finally
+            stream.Free;
+        end;
+    except
+        result := 0;
+    end;
+end;
+
 constructor Tnc_upload_manager.create(file_library : Tnc_file_library;
-    max_file_bytes : Int64; max_chunk_bytes : Int64);
+    max_file_bytes : Int64; max_chunk_bytes : Int64;
+    retention_seconds : Int64);
 begin
     inherited Create;
 
@@ -125,15 +182,25 @@ begin
         raise Exception.Create('Upload manager requires a file library.');
     end;
 
+    if retention_seconds < 1 then
+    begin
+        raise Exception.Create(
+            'Upload session retention must be at least one second.');
+    end;
+
     f_library := file_library;
     f_max_file_bytes := max_file_bytes;
     f_max_chunk_bytes := max_chunk_bytes;
+    f_retention_seconds := retention_seconds;
+    f_cancelled_total := 0;
+    f_corrupt_cleaned_total := 0;
+    f_expired_cleaned_total := 0;
+    f_orphan_parts_cleaned_total := 0;
+    f_reclaimed_bytes_total := 0;
+    f_last_cleanup_unix := 0;
     f_uploads_path := nc_join_path(f_library.meta_path, 'uploads');
     f_lock := TCriticalSection.Create;
-    f_sessions := TStringList.Create;
-    f_sessions.CaseSensitive := true;
-    f_sessions.Duplicates := dupError;
-    f_sessions.Sorted := true;
+    f_sessions := Tnc_string_map.create(true);
 end;
 
 destructor Tnc_upload_manager.destroy;
@@ -151,15 +218,8 @@ begin
 end;
 
 procedure Tnc_upload_manager.free_sessions_unlocked;
-var
-    index : Integer;
 begin
-    for index := f_sessions.Count - 1 downto 0 do
-    begin
-        f_sessions.Objects[index].Free;
-    end;
-
-    f_sessions.Clear;
+    f_sessions.clear;
 end;
 
 function Tnc_upload_manager.manifest_path_unlocked(
@@ -175,8 +235,6 @@ end;
 
 function Tnc_upload_manager.find_session_unlocked(
     upload_id : string) : TObject;
-var
-    index : Integer;
 begin
     result := nil;
 
@@ -185,12 +243,7 @@ begin
         exit;
     end;
 
-    index := f_sessions.IndexOf(upload_id);
-
-    if index >= 0 then
-    begin
-        result := f_sessions.Objects[index];
-    end;
+    f_sessions.try_get_object(upload_id, result);
 end;
 
 function Tnc_upload_manager.session_status_unlocked(
@@ -242,19 +295,37 @@ begin
     end;
 end;
 
-procedure Tnc_upload_manager.remove_session_unlocked(index : Integer);
+function Tnc_upload_manager.remove_session_at_unlocked(index : Integer) : Int64;
 var
+    part_path : string;
     session : Tnc_upload_session;
 begin
-    session := Tnc_upload_session(f_sessions.Objects[index]);
+    session := Tnc_upload_session(f_sessions.object_at(index));
+    part_path := part_path_unlocked(session.value.upload_id);
+    result := nc_part_file_size(part_path);
     nc_delete_file_checked(manifest_path_unlocked(session.value.upload_id));
-    nc_delete_file_checked(part_path_unlocked(session.value.upload_id));
-    f_sessions.Delete(index);
-    session.Free;
+    nc_delete_file_checked(part_path);
+    f_sessions.delete_at(index);
+end;
+
+function Tnc_upload_manager.remove_session_by_id_unlocked(
+    upload_id : string) : Int64;
+var
+    index : Integer;
+begin
+    index := f_sessions.index_of(upload_id);
+
+    if index < 0 then
+    begin
+        result := 0;
+        exit;
+    end;
+
+    result := remove_session_at_unlocked(index);
 end;
 
 function Tnc_upload_manager.load_session_unlocked(upload_id : string;
-    now_unix : Int64) : TObject;
+    now_unix : Int64; out was_expired : Boolean) : TObject;
 var
     data : TJSONData;
     file_content : RawByteString;
@@ -264,6 +335,7 @@ var
     session : Tnc_upload_session;
 begin
     result := nil;
+    was_expired := false;
     session := nil;
     data := nil;
     file_stream := nil;
@@ -341,10 +413,14 @@ begin
                 (session.value.received_bytes > session.value.size) or
                 (Int64(session.context.total_len) <>
                 session.value.received_bytes) or
-                (session.value.updated_unix <= 0) or
-                (now_unix - session.value.updated_unix >
-                nc_upload_stale_seconds) then
+                (session.value.updated_unix <= 0) then
             begin
+                exit;
+            end;
+
+            if now_unix - session.value.updated_unix > f_retention_seconds then
+            begin
+                was_expired := true;
                 exit;
             end;
 
@@ -388,11 +464,17 @@ begin
     end;
 end;
 
-procedure Tnc_upload_manager.cleanup_orphan_parts_unlocked;
+procedure Tnc_upload_manager.cleanup_orphan_parts_unlocked(
+    out cleaned_count : Int64; out reclaimed_bytes : Int64);
 var
+    part_path : string;
+    part_size : Int64;
     search_rec : TSearchRec;
     upload_id : string;
 begin
+    cleaned_count := 0;
+    reclaimed_bytes := 0;
+
     if FindFirst(IncludeTrailingPathDelimiter(f_uploads_path) + '*.part',
         faAnyFile, search_rec) <> 0 then
     begin
@@ -409,9 +491,15 @@ begin
             upload_id := ChangeFileExt(search_rec.Name, '');
 
             if nc_upload_id_valid(upload_id) and
-                (f_sessions.IndexOf(upload_id) < 0) then
+                (not f_sessions.contains(upload_id)) then
             begin
-                nc_delete_file_checked(part_path_unlocked(upload_id));
+                part_path := part_path_unlocked(upload_id);
+                part_size := nc_part_file_size(part_path);
+                nc_delete_file_checked(part_path);
+                Inc(cleaned_count);
+                Inc(reclaimed_bytes, part_size);
+                Inc(f_orphan_parts_cleaned_total);
+                Inc(f_reclaimed_bytes_total, part_size);
             end;
         until FindNext(search_rec) <> 0;
     finally
@@ -420,30 +508,67 @@ begin
 end;
 
 procedure Tnc_upload_manager.cleanup_stale_sessions_unlocked(
-    now_unix : Int64);
+    now_unix : Int64; out cleaned_count : Int64; out reclaimed_bytes : Int64);
+var
+    index : Integer;
+    part_size : Int64;
+    session : Tnc_upload_session;
+begin
+    cleaned_count := 0;
+    reclaimed_bytes := 0;
+
+    for index := f_sessions.count - 1 downto 0 do
+    begin
+        session := Tnc_upload_session(f_sessions.object_at(index));
+
+        if now_unix - session.value.updated_unix > f_retention_seconds then
+        begin
+            part_size := remove_session_at_unlocked(index);
+            Inc(cleaned_count);
+            Inc(reclaimed_bytes, part_size);
+            Inc(f_expired_cleaned_total);
+            Inc(f_reclaimed_bytes_total, part_size);
+        end;
+    end;
+
+    f_last_cleanup_unix := now_unix;
+end;
+
+function Tnc_upload_manager.build_maintenance_status_unlocked : Tnc_upload_maintenance_status;
 var
     index : Integer;
     session : Tnc_upload_session;
 begin
-    for index := f_sessions.Count - 1 downto 0 do
-    begin
-        session := Tnc_upload_session(f_sessions.Objects[index]);
+    result.retention_seconds := f_retention_seconds;
+    result.active_sessions := f_sessions.count;
+    result.active_received_bytes := 0;
 
-        if now_unix - session.value.updated_unix >
-            nc_upload_stale_seconds then
-        begin
-            remove_session_unlocked(index);
-        end;
+    for index := 0 to f_sessions.count - 1 do
+    begin
+        session := Tnc_upload_session(f_sessions.object_at(index));
+        Inc(result.active_received_bytes, session.value.received_bytes);
     end;
+
+    result.expired_cleaned_total := f_expired_cleaned_total;
+    result.corrupt_cleaned_total := f_corrupt_cleaned_total;
+    result.cancelled_total := f_cancelled_total;
+    result.orphan_parts_cleaned_total := f_orphan_parts_cleaned_total;
+    result.reclaimed_bytes_total := f_reclaimed_bytes_total;
+    result.last_cleanup_unix := f_last_cleanup_unix;
 end;
 
 procedure Tnc_upload_manager.load_sessions_unlocked;
 var
+    cleaned_orphans : Int64;
     index : Integer;
     now_unix : Int64;
+    orphan_bytes : Int64;
+    part_path : string;
+    part_size : Int64;
     search_rec : TSearchRec;
     session : TObject;
     upload_id : string;
+    was_expired : Boolean;
 begin
     free_sessions_unlocked;
     now_unix := nc_upload_now_unix;
@@ -460,16 +585,29 @@ begin
                     continue;
                 end;
 
-                session := load_session_unlocked(upload_id, now_unix);
+                session := load_session_unlocked(upload_id, now_unix,
+                    was_expired);
 
                 if Assigned(session) then
                 begin
-                    f_sessions.AddObject(upload_id, session);
+                    f_sessions.put(upload_id, session);
                 end
                 else if nc_upload_id_valid(upload_id) then
                 begin
+                    part_path := part_path_unlocked(upload_id);
+                    part_size := nc_part_file_size(part_path);
                     nc_delete_file_checked(manifest_path_unlocked(upload_id));
-                    nc_delete_file_checked(part_path_unlocked(upload_id));
+                    nc_delete_file_checked(part_path);
+                    Inc(f_reclaimed_bytes_total, part_size);
+
+                    if was_expired then
+                    begin
+                        Inc(f_expired_cleaned_total);
+                    end
+                    else
+                    begin
+                        Inc(f_corrupt_cleaned_total);
+                    end;
                 end;
             until FindNext(search_rec) <> 0;
         finally
@@ -477,12 +615,15 @@ begin
         end;
     end;
 
-    for index := f_sessions.Count - 1 downto nc_max_active_uploads do
+    for index := f_sessions.count - 1 downto nc_max_active_uploads do
     begin
-        remove_session_unlocked(index);
+        part_size := remove_session_at_unlocked(index);
+        Inc(f_expired_cleaned_total);
+        Inc(f_reclaimed_bytes_total, part_size);
     end;
 
-    cleanup_orphan_parts_unlocked;
+    cleanup_orphan_parts_unlocked(cleaned_orphans, orphan_bytes);
+    f_last_cleanup_unix := now_unix;
 end;
 
 procedure Tnc_upload_manager.initialize;
@@ -497,11 +638,54 @@ begin
     end;
 end;
 
+function Tnc_upload_manager.get_maintenance_status : Tnc_upload_maintenance_status;
+begin
+    f_lock.Acquire;
+    try
+        result := build_maintenance_status_unlocked;
+    finally
+        f_lock.Release;
+    end;
+end;
+
+function Tnc_upload_manager.run_maintenance(force_sweep : Boolean;
+    out swept_expired : Int64; out swept_orphans : Int64;
+    out swept_reclaimed_bytes : Int64) : Tnc_upload_maintenance_status;
+var
+    expired_bytes : Int64;
+    now_unix : Int64;
+    orphan_bytes : Int64;
+begin
+    swept_expired := 0;
+    swept_orphans := 0;
+    swept_reclaimed_bytes := 0;
+    f_lock.Acquire;
+    try
+        now_unix := nc_upload_now_unix;
+
+        if force_sweep or
+            (now_unix - f_last_cleanup_unix >=
+            nc_upload_maintenance_interval_seconds) then
+        begin
+            cleanup_stale_sessions_unlocked(now_unix, swept_expired,
+                expired_bytes);
+            cleanup_orphan_parts_unlocked(swept_orphans, orphan_bytes);
+            swept_reclaimed_bytes := expired_bytes + orphan_bytes;
+        end;
+
+        result := build_maintenance_status_unlocked;
+    finally
+        f_lock.Release;
+    end;
+end;
+
 function Tnc_upload_manager.start_upload(account_id : string;
     relative_path : string; size : Int64; content_hash : string;
     expected_current_hash : string; out status : Tnc_upload_status) : Boolean;
 var
     already_committed : Boolean;
+    cleaned_count : Int64;
+    cleaned_bytes : Int64;
     file_stream : TFileStream;
     index : Integer;
     now_unix : Int64;
@@ -534,11 +718,11 @@ begin
     f_lock.Acquire;
     try
         now_unix := nc_upload_now_unix;
-        cleanup_stale_sessions_unlocked(now_unix);
+        cleanup_stale_sessions_unlocked(now_unix, cleaned_count, cleaned_bytes);
 
-        for index := 0 to f_sessions.Count - 1 do
+        for index := 0 to f_sessions.count - 1 do
         begin
-            session := Tnc_upload_session(f_sessions.Objects[index]);
+            session := Tnc_upload_session(f_sessions.object_at(index));
 
             if (session.value.account_id = account_id) and
                 (session.value.relative_path = relative_path) and
@@ -552,7 +736,7 @@ begin
             end;
         end;
 
-        if f_sessions.Count >= nc_max_active_uploads then
+        if f_sessions.count >= nc_max_active_uploads then
         begin
             nc_raise_error(nc_error_conflict,
                 'Too many resumable uploads are active.', 409);
@@ -603,7 +787,7 @@ begin
             end;
 
             save_session_unlocked(session);
-            f_sessions.AddObject(session.value.upload_id, session);
+            f_sessions.put(session.value.upload_id, session);
             status := session.value;
             session := nil;
             result := true;
@@ -626,11 +810,14 @@ end;
 function Tnc_upload_manager.get_status(account_id : string;
     upload_id : string; out status : Tnc_upload_status) : Boolean;
 var
+    cleaned_bytes : Int64;
+    cleaned_count : Int64;
     session_object : TObject;
 begin
     f_lock.Acquire;
     try
-        cleanup_stale_sessions_unlocked(nc_upload_now_unix);
+        cleanup_stale_sessions_unlocked(nc_upload_now_unix, cleaned_count,
+            cleaned_bytes);
         session_object := find_session_unlocked(LowerCase(Trim(upload_id)));
         validate_owner_unlocked(session_object, account_id);
         status := session_status_unlocked(session_object);
@@ -645,6 +832,8 @@ procedure Tnc_upload_manager.write_chunk(account_id : string;
     content_hash : string; out status : Tnc_upload_status);
 var
     actual_hash : string;
+    cleaned_bytes : Int64;
+    cleaned_count : Int64;
     file_stream : TFileStream;
     old_context : Tnc_sha256_context;
     old_received : Int64;
@@ -675,7 +864,8 @@ begin
 
     f_lock.Acquire;
     try
-        cleanup_stale_sessions_unlocked(nc_upload_now_unix);
+        cleanup_stale_sessions_unlocked(nc_upload_now_unix, cleaned_count,
+            cleaned_bytes);
         session_object := find_session_unlocked(LowerCase(Trim(upload_id)));
         validate_owner_unlocked(session_object, account_id);
         session := Tnc_upload_session(session_object);
@@ -741,14 +931,17 @@ function Tnc_upload_manager.commit_upload(account_id : string;
     upload_id : string; out status : Tnc_upload_status;
     out created : Boolean) : Int64;
 var
+    cleaned_bytes : Int64;
+    cleaned_count : Int64;
     file_stream : TFileStream;
-    index : Integer;
+    part_size : Int64;
     session : Tnc_upload_session;
     session_object : TObject;
 begin
     f_lock.Acquire;
     try
-        cleanup_stale_sessions_unlocked(nc_upload_now_unix);
+        cleanup_stale_sessions_unlocked(nc_upload_now_unix, cleaned_count,
+            cleaned_bytes);
         upload_id := LowerCase(Trim(upload_id));
         session_object := find_session_unlocked(upload_id);
         validate_owner_unlocked(session_object, account_id);
@@ -769,16 +962,15 @@ begin
                 session.value.size, session.value.content_hash) then
             begin
                 result := session.value.size;
-                index := f_sessions.IndexOf(upload_id);
-                remove_session_unlocked(index);
+                part_size := remove_session_by_id_unlocked(upload_id);
+                Inc(f_reclaimed_bytes_total, part_size);
                 exit;
             end;
         end;
 
         if not FileExists(part_path_unlocked(upload_id)) then
         begin
-            index := f_sessions.IndexOf(upload_id);
-            remove_session_unlocked(index);
+            remove_session_by_id_unlocked(upload_id);
             nc_raise_error(nc_error_conflict,
                 'Previously committed file changed. Start a new upload.', 409);
         end;
@@ -799,8 +991,9 @@ begin
           part file is committed by renaming it instead of copying it. }
         if nc_sha256_final_hex(session.context) <> session.value.content_hash then
         begin
-            index := f_sessions.IndexOf(upload_id);
-            remove_session_unlocked(index);
+            part_size := remove_session_by_id_unlocked(upload_id);
+            Inc(f_corrupt_cleaned_total);
+            Inc(f_reclaimed_bytes_total, part_size);
             nc_raise_error(nc_error_hash_mismatch,
                 'Uploaded content hash does not match.', 422);
         end;
@@ -809,8 +1002,7 @@ begin
             part_path_unlocked(upload_id), session.value.content_hash,
             session.value.expected_current_hash);
 
-        index := f_sessions.IndexOf(upload_id);
-        remove_session_unlocked(index);
+        remove_session_by_id_unlocked(upload_id);
     finally
         f_lock.Release;
     end;
@@ -819,17 +1011,21 @@ end;
 procedure Tnc_upload_manager.cancel_upload(account_id : string;
     upload_id : string);
 var
-    index : Integer;
+    cleaned_bytes : Int64;
+    cleaned_count : Int64;
+    part_size : Int64;
     session_object : TObject;
 begin
     f_lock.Acquire;
     try
-        cleanup_stale_sessions_unlocked(nc_upload_now_unix);
+        cleanup_stale_sessions_unlocked(nc_upload_now_unix, cleaned_count,
+            cleaned_bytes);
         upload_id := LowerCase(Trim(upload_id));
         session_object := find_session_unlocked(upload_id);
         validate_owner_unlocked(session_object, account_id);
-        index := f_sessions.IndexOf(upload_id);
-        remove_session_unlocked(index);
+        part_size := remove_session_by_id_unlocked(upload_id);
+        Inc(f_cancelled_total);
+        Inc(f_reclaimed_bytes_total, part_size);
     finally
         f_lock.Release;
     end;

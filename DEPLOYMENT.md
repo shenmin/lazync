@@ -192,6 +192,7 @@ private_key_file=
 [storage]
 library_path=/srv/lazync/default
 default_version_count=8
+upload_session_retention_days=7
 
 [logging]
 log_file=/var/log/lazync/lazync-server.log
@@ -223,7 +224,11 @@ uploads are bounded by `max_upload_bytes`, including multipart framing. Set the
 proxy request-body limit at or above the larger enabled request size, and use a
 finite per-request timeout compatible with the client's 120-second transfer
 timeout. Also bound concurrent connections, headers, and idle time; the proxy is
-the first resource-control layer for a WAN-facing deployment.
+the first resource-control layer for a WAN-facing deployment. `upload_session_retention_days` (`1..365`, default `7`) sets how long idle
+resumable upload sessions remain on disk before automatic cleanup; Web Trash
+items are never purged automatically. Upgrading an existing Schema `1` library
+automatically shards `.lazync/index`, `.lazync/versions`, and `.lazync/trash`
+to Schema `2` on startup.
 Configure HSTS at the proxy after HTTPS is verified; the backend cannot add it
 when it sees only loopback HTTP.
 
@@ -481,21 +486,31 @@ subject to `max_upload_bytes`. A changed remote content hash discards older
 partials for that path, and startup removes partials untouched for seven days.
 
 The client creates `.lazync-client` inside the managed directory for its
-ownership marker, per-binding binary sync state, resumable download partials,
-and process lock. Windows marks this internal directory as hidden and repairs
-the attribute when an existing binding starts. Do not edit or copy that
-directory between unrelated managed roots.
+ownership marker, per-binding binary sync state, persistent work-queue
+snapshot, resumable download partials, and process lock. Windows marks this
+internal directory as hidden and repairs the attribute when an existing binding
+starts. Do not edit or copy that directory between unrelated managed roots.
 The managed-folder field is read-only after binding; use **Open folder** to
-open it. Configured file,
-directory, Glob, and extension filters are applied in both directions.
+open it. Configured file, directory, Glob, and extension filters are applied in
+both directions. The **Activity** tab splits into an upper **Work Queue** table
+with live byte/percent progress and **Retry now**, **Cancel**, and **Ignore**
+controls, and a lower event log; cancelled and ignored items stay suppressed
+across restarts until the local or remote file version changes.
 
-Local file/directory creates and file modifications, plus remote file/directory
-creates, file-content updates, and confirmed remote deletions are propagated in
-this milestone. A remote file is removed locally only when its content still
-matches the last synchronized SHA-256 and the path remains in the current
+Local file/directory creates and file modifications, remote file/directory
+creates, file-content updates, and guarded bidirectional deletions are
+propagated when connected to a protocol-v2 server (`conditional_file_delete`
+and `trash_restore`). A remote file is removed locally only when its content
+still matches the last synchronized SHA-256 and the path remains in the current
 account's read scope; otherwise the client keeps it and reports a conflict or
 permission error. A remotely deleted synchronized directory is removed only
-while empty. Local deletion and rename propagation are not active.
+while empty. Local deletions wait roughly 3 seconds to avoid false deletions
+during safe-save replacements, verify the managed-root binding marker, pause
+for confirmation on large batches (> 1,000 files or > 20% of the synchronized
+baseline with at least 10 files), and move unchanged server files to Web Trash
+(`/web/trash`) via conditional `DELETE` (`If-Match`). Against an older
+protocol-v1 server without those capabilities, local deletions are not sent.
+Local rename/move pairing is not active yet.
 
 After password login, the server issues a revocable device token. The client
 stores it as a generic credential owned by the current Windows user and writes
@@ -558,8 +573,10 @@ The badges mean:
 
 Changing a synced file removes its green state on the next scan. Stopping or
 pausing the sync engine clears all published states rather than leaving stale
-success indicators. A crashed publisher expires after its heartbeat stops.
-Badges are informational and do not affect upload decisions.
+success indicators. A crashed publisher expires after its heartbeat stops. The
+shared-memory status table publishes up to `131,072` entries, prioritizing error
+and active-transfer items before synchronized files on larger trees so memory
+stays bounded. Badges are informational and do not affect upload decisions.
 
 Explorer may require sign-out/sign-in after installation or update. Windows
 has only 15 overlay slots, including system-reserved slots, so other sync and

@@ -17,7 +17,8 @@ interface
 
 uses
     Classes,
-    SyncObjs;
+    SyncObjs,
+    nc_string_map;
 
 type
     Tnc_hash_index = class
@@ -27,7 +28,7 @@ type
         f_last_flush : QWord;
         f_loaded : array[0..255] of Boolean;
         f_lock : TCriticalSection;
-        f_shards : array[0..255] of TStringList;
+        f_shards : array[0..255] of Tnc_string_map;
         f_temp_path : string;
         procedure ensure_shard_unlocked(shard : Integer);
         procedure flush_unlocked;
@@ -102,7 +103,6 @@ end;
 
 destructor Tnc_hash_index.destroy;
 var
-    index : Integer;
     shard : Integer;
 begin
     try
@@ -113,15 +113,7 @@ begin
 
     for shard := 0 to 255 do
     begin
-        if Assigned(f_shards[shard]) then
-        begin
-            for index := 0 to f_shards[shard].Count - 1 do
-            begin
-                f_shards[shard].Objects[index].Free;
-            end;
-
-            f_shards[shard].Free;
-        end;
+        f_shards[shard].Free;
     end;
 
     f_lock.Free;
@@ -141,7 +133,7 @@ var
     line : string;
     lines : TStringList;
     line_index : Integer;
-    list : TStringList;
+    map : Tnc_string_map;
     stream : TFileStream;
 begin
     if f_loaded[shard] then
@@ -149,12 +141,8 @@ begin
         exit;
     end;
 
-    list := TStringList.Create;
-    list.CaseSensitive := true;
-    list.UseLocale := false;
-    list.Duplicates := dupIgnore;
-    list.Sorted := true;
-    f_shards[shard] := list;
+    map := Tnc_string_map.create(true);
+    f_shards[shard] := map;
     f_loaded[shard] := true;
 
     if not FileExists(shard_path(shard)) then
@@ -194,6 +182,7 @@ begin
             fields.Delimiter := #9;
             { Paths may contain '"'; fields are never quoted. }
             fields.QuoteChar := #0;
+            map.reserve(lines.Count);
 
             for line_index := 1 to lines.Count - 1 do
             begin
@@ -214,26 +203,24 @@ begin
                     continue;
                 end;
 
-                item := Tnc_hash_index_item.Create;
-                item.content_hash := LowerCase(fields[0]);
-                item.fingerprint := fields[1];
-
-                if list.IndexOf(fields[2]) >= 0 then
+                if map.contains(fields[2]) then
                 begin
-                    item.Free;
                     continue;
                 end;
 
-                list.AddObject(fields[2], item);
+                item := Tnc_hash_index_item.Create;
+                item.content_hash := LowerCase(fields[0]);
+                item.fingerprint := fields[1];
+                try
+                    map.put(fields[2], item);
+                except
+                    item.Free;
+                    raise;
+                end;
             end;
         except
             { A damaged shard is rebuilt from file content. }
-            for line_index := 0 to list.Count - 1 do
-            begin
-                list.Objects[line_index].Free;
-            end;
-
-            list.Clear;
+            map.clear;
         end;
     finally
         fields.Free;
@@ -244,7 +231,7 @@ end;
 function Tnc_hash_index.lookup(relative_path : string; fingerprint : string;
     out content_hash : string) : Boolean;
 var
-    item_index : Integer;
+    item_obj : TObject;
     item : Tnc_hash_index_item;
     shard : Integer;
 begin
@@ -260,14 +247,13 @@ begin
     f_lock.Acquire;
     try
         ensure_shard_unlocked(shard);
-        item_index := f_shards[shard].IndexOf(relative_path);
 
-        if item_index < 0 then
+        if not f_shards[shard].try_get_object(relative_path, item_obj) then
         begin
             exit;
         end;
 
-        item := Tnc_hash_index_item(f_shards[shard].Objects[item_index]);
+        item := Tnc_hash_index_item(item_obj);
 
         if item.fingerprint = fingerprint then
         begin
@@ -282,7 +268,7 @@ end;
 procedure Tnc_hash_index.store(relative_path : string; fingerprint : string;
     content_hash : string);
 var
-    item_index : Integer;
+    item_obj : TObject;
     item : Tnc_hash_index_item;
     shard : Integer;
 begin
@@ -300,11 +286,10 @@ begin
     f_lock.Acquire;
     try
         ensure_shard_unlocked(shard);
-        item_index := f_shards[shard].IndexOf(relative_path);
 
-        if item_index >= 0 then
+        if f_shards[shard].try_get_object(relative_path, item_obj) then
         begin
-            item := Tnc_hash_index_item(f_shards[shard].Objects[item_index]);
+            item := Tnc_hash_index_item(item_obj);
 
             if (item.fingerprint = fingerprint) and
                 (item.content_hash = content_hash) then
@@ -317,7 +302,7 @@ begin
             item := Tnc_hash_index_item.Create;
 
             try
-                f_shards[shard].AddObject(relative_path, item);
+                f_shards[shard].put(relative_path, item);
             except
                 item.Free;
                 raise;
@@ -334,7 +319,6 @@ end;
 
 procedure Tnc_hash_index.remove(relative_path : string);
 var
-    item_index : Integer;
     shard : Integer;
 begin
     if relative_path = '' then
@@ -346,12 +330,9 @@ begin
     f_lock.Acquire;
     try
         ensure_shard_unlocked(shard);
-        item_index := f_shards[shard].IndexOf(relative_path);
 
-        if item_index >= 0 then
+        if f_shards[shard].remove(relative_path) then
         begin
-            f_shards[shard].Objects[item_index].Free;
-            f_shards[shard].Delete(item_index);
             f_dirty[shard] := true;
         end;
     finally
@@ -365,32 +346,41 @@ var
     item : Tnc_hash_index_item;
     item_index : Integer;
     shard : Integer;
+    sorted_entries : TStringList;
 begin
-    for shard := 0 to 255 do
-    begin
-        if not f_dirty[shard] then
+    sorted_entries := TStringList.Create;
+    try
+        for shard := 0 to 255 do
         begin
-            continue;
-        end;
-
-        builder := TStringList.Create;
-        try
-            builder.LineBreak := #10;
-            builder.Add(nc_hash_index_header);
-
-            for item_index := 0 to f_shards[shard].Count - 1 do
+            if not f_dirty[shard] then
             begin
-                item := Tnc_hash_index_item(f_shards[shard].Objects[item_index]);
-                builder.Add(item.content_hash + #9 + item.fingerprint + #9 +
-                    f_shards[shard][item_index]);
+                continue;
             end;
 
-            nc_write_string_file_atomic(shard_path(shard), f_temp_path,
-                RawByteString(builder.Text));
-            f_dirty[shard] := false;
-        finally
-            builder.Free;
+            f_shards[shard].to_sorted_list(sorted_entries);
+            builder := TStringList.Create;
+            try
+                builder.LineBreak := #10;
+                builder.Capacity := sorted_entries.Count + 1;
+                builder.Add(nc_hash_index_header);
+
+                for item_index := 0 to sorted_entries.Count - 1 do
+                begin
+                    item := Tnc_hash_index_item(
+                        sorted_entries.Objects[item_index]);
+                    builder.Add(item.content_hash + #9 + item.fingerprint +
+                        #9 + sorted_entries[item_index]);
+                end;
+
+                nc_write_string_file_atomic(shard_path(shard), f_temp_path,
+                    RawByteString(builder.Text));
+                f_dirty[shard] := false;
+            finally
+                builder.Free;
+            end;
         end;
+    finally
+        sorted_entries.Free;
     end;
 
     f_last_flush := GetTickCount64;

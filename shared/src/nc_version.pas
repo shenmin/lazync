@@ -13,8 +13,8 @@ const
     nc_build_dirty = true;
     {$ENDIF}
     nc_app_name = 'Lazync';
-    nc_protocol_version = 1;
-    nc_storage_schema_version = 1;
+    nc_protocol_version = 2;
+    nc_storage_schema_version = 2;
 
 function nc_detailed_version_text : string;
 

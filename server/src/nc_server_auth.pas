@@ -128,6 +128,8 @@ function nc_auth_path_visible(const context : Tnc_auth_context;
     relative_path : string) : Boolean;
 function nc_auth_default_directory(const context : Tnc_auth_context) : string;
 procedure nc_auth_read_roots(const context : Tnc_auth_context; roots : TStrings);
+procedure nc_auth_write_roots(const context : Tnc_auth_context;
+    roots : TStrings);
 
 implementation
 
@@ -713,6 +715,28 @@ begin
     for index := 0 to Length(context.grants) - 1 do
     begin
         roots.Add(context.grants[index].path);
+    end;
+end;
+
+procedure nc_auth_write_roots(const context : Tnc_auth_context;
+    roots : TStrings);
+var
+    index : Integer;
+begin
+    roots.Clear;
+
+    if context.administrator then
+    begin
+        roots.Add('*');
+        exit;
+    end;
+
+    for index := 0 to Length(context.grants) - 1 do
+    begin
+        if context.grants[index].writable then
+        begin
+            roots.Add(context.grants[index].path);
+        end;
     end;
 end;
 
