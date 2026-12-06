@@ -9,7 +9,10 @@ uses
 
 const
     nc_max_client_bindings = 32;
+    nc_max_client_device_name_bytes = 128;
 
+function nc_default_client_device_name : string;
+function nc_normalize_client_device_name(value : string) : string;
 procedure nc_remove_client_startup_entry;
 
 type
@@ -24,6 +27,7 @@ type
         proxy_url : string;
         credential_id : string;
         device_id : string;
+        device_name : string;
     end;
 
     Tnc_sync_binding = class
@@ -47,6 +51,7 @@ type
         f_config_path : string;
         f_language : string;
         f_last_ca_file : string;
+        f_last_device_name : string;
         f_last_proxy_url : string;
         f_last_server_url : string;
         f_last_username : string;
@@ -58,6 +63,7 @@ type
         function get_binding(index : Integer) : Tnc_sync_binding;
         function get_binding_count : Integer;
         function get_ca_file : string;
+        function get_device_name : string;
         function get_filters : TStringList;
         function get_proxy_url : string;
         function get_server_url : string;
@@ -67,6 +73,7 @@ type
             filter_count : Integer; filters : TStrings);
         procedure reset_loaded_state;
         procedure set_ca_file(value : string);
+        procedure set_device_name(value : string);
         procedure set_proxy_url(value : string);
         procedure set_server_url(value : string);
         procedure set_sync_folder(value : string);
@@ -99,6 +106,8 @@ type
             write f_last_username;
         property last_ca_file : string read f_last_ca_file
             write f_last_ca_file;
+        property last_device_name : string read f_last_device_name
+            write set_device_name;
         property last_proxy_url : string read f_last_proxy_url
             write f_last_proxy_url;
         property legacy_sync_folder : string read f_legacy_sync_folder;
@@ -112,6 +121,8 @@ type
         property sync_folder : string read get_sync_folder write set_sync_folder;
         property ca_file : string read get_ca_file write set_ca_file;
         property proxy_url : string read get_proxy_url write set_proxy_url;
+        property device_name : string read get_device_name
+            write set_device_name;
         property filters : TStringList read get_filters;
     end;
 
@@ -122,7 +133,8 @@ uses
     IniFiles,
     SysUtils,
     nc_file_ops,
-    nc_hash
+    nc_hash,
+    nc_path_rules
     {$IFDEF WINDOWS}
     , Registry
     , Windows
@@ -171,6 +183,70 @@ begin
     inherited Destroy;
 end;
 
+function nc_default_client_device_name : string;
+var
+    cleaned : string;
+    index : Integer;
+    raw_name : string;
+begin
+    raw_name := Trim(SysUtils.GetEnvironmentVariable('COMPUTERNAME'));
+
+    if raw_name = '' then
+    begin
+        raw_name := Trim(SysUtils.GetEnvironmentVariable('HOSTNAME'));
+    end;
+
+    cleaned := '';
+
+    for index := 1 to Length(raw_name) do
+    begin
+        if (Byte(raw_name[index]) >= 32) and (Byte(raw_name[index]) <> 127) then
+        begin
+            cleaned := cleaned + raw_name[index];
+        end;
+    end;
+
+    cleaned := Trim(nc_utf8_truncate_bytes(cleaned,
+        nc_max_client_device_name_bytes));
+
+    if cleaned = '' then
+    begin
+        result := 'Lazync client';
+    end
+    else
+    begin
+        result := cleaned;
+    end;
+end;
+
+function nc_normalize_client_device_name(value : string) : string;
+var
+    index : Integer;
+begin
+    result := Trim(value);
+
+    if result = '' then
+    begin
+        result := nc_default_client_device_name;
+        exit;
+    end;
+
+    if Length(result) > nc_max_client_device_name_bytes then
+    begin
+        raise Exception.Create(
+            'Device name must contain at most 128 UTF-8 bytes.');
+    end;
+
+    for index := 1 to Length(result) do
+    begin
+        if (Byte(result[index]) < 32) or (Byte(result[index]) = 127) then
+        begin
+            raise Exception.Create(
+                'Device name contains invalid control characters.');
+        end;
+    end;
+end;
+
 constructor Tnc_client_config.create(config_path : string);
 begin
     inherited Create;
@@ -191,6 +267,7 @@ begin
     f_last_server_url := 'http://127.0.0.1:8080';
     f_last_username := 'lazync';
     f_last_ca_file := '';
+    f_last_device_name := nc_default_client_device_name;
     f_last_proxy_url := '';
     f_legacy_sync_folder := IncludeTrailingPathDelimiter(GetUserDir) +
         'Lazync';
@@ -394,6 +471,31 @@ begin
     end;
 end;
 
+function Tnc_client_config.get_device_name : string;
+begin
+    if Assigned(f_account) and (Trim(f_account.device_name) <> '') then
+    begin
+        result := f_account.device_name;
+    end
+    else
+    begin
+        result := nc_normalize_client_device_name(f_last_device_name);
+    end;
+end;
+
+procedure Tnc_client_config.set_device_name(value : string);
+var
+    normalized : string;
+begin
+    normalized := nc_normalize_client_device_name(value);
+    f_last_device_name := normalized;
+
+    if Assigned(f_account) then
+    begin
+        f_account.device_name := normalized;
+    end;
+end;
+
 function Tnc_client_config.get_sync_folder : string;
 begin
     if has_binding then
@@ -525,6 +627,9 @@ begin
             f_last_username);
         f_last_ca_file := ini_file.ReadString('connection', 'last_ca_file',
             f_last_ca_file);
+        f_last_device_name := nc_normalize_client_device_name(
+            ini_file.ReadString('connection', 'last_device_name',
+            f_last_device_name));
         f_last_proxy_url := ini_file.ReadString('connection',
             'last_proxy_url', f_last_proxy_url);
         f_legacy_sync_folder := ini_file.ReadString('connection',
@@ -567,6 +672,8 @@ begin
             'credential_id', '')));
         f_account.device_id := LowerCase(Trim(ini_file.ReadString('account',
             'device_id', '')));
+        f_account.device_name := nc_normalize_client_device_name(
+            ini_file.ReadString('account', 'device_name', f_last_device_name));
         nc_require_config_identifier(f_account.instance_id, 'instance_id');
         nc_require_config_identifier(f_account.credential_id, 'credential_id');
         nc_require_config_identifier(f_account.device_id, 'device_id');
@@ -673,6 +780,8 @@ begin
             f_last_server_url);
         ini_file.WriteString('connection', 'last_username', f_last_username);
         ini_file.WriteString('connection', 'last_ca_file', f_last_ca_file);
+        ini_file.WriteString('connection', 'last_device_name',
+            f_last_device_name);
         ini_file.WriteString('connection', 'last_proxy_url', f_last_proxy_url);
         ini_file.WriteString('connection', 'last_sync_folder',
             f_legacy_sync_folder);
@@ -690,6 +799,8 @@ begin
             ini_file.WriteString('account', 'credential_id',
                 f_account.credential_id);
             ini_file.WriteString('account', 'device_id', f_account.device_id);
+            ini_file.WriteString('account', 'device_name',
+                nc_normalize_client_device_name(f_account.device_name));
         end;
 
         ini_file.WriteInteger('bindings', 'count',
@@ -792,6 +903,8 @@ begin
     f_account.proxy_url := Trim(proxy_url);
     f_account.credential_id := credential_id;
     f_account.device_id := device_id;
+    f_account.device_name := nc_normalize_client_device_name(
+        f_last_device_name);
     binding := Tnc_sync_binding.Create;
     binding.binding_id := binding_id;
     binding.account_id := account_id;
@@ -821,6 +934,11 @@ begin
         f_last_username := f_account.username;
         f_last_ca_file := f_account.ca_file;
         f_last_proxy_url := f_account.proxy_url;
+
+        if Trim(f_account.device_name) <> '' then
+        begin
+            f_last_device_name := f_account.device_name;
+        end;
     end;
 
     if has_binding then

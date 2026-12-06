@@ -85,7 +85,8 @@ No authentication is required. Example response:
     "file_list_write_roots",
     "trash_restore",
     "tombstones",
-    "upload_maintenance"
+    "upload_maintenance",
+    "device_management"
   ]
 }
 ```
@@ -122,6 +123,7 @@ Successful response:
   "account_id": "fedcba9876543210fedcba9876543210",
   "username": "alice",
   "administrator": false,
+  "device_id": "",
   "server_version": "0.1.0-dev.20261205",
   "protocol_version": 2,
   "capabilities": [
@@ -133,7 +135,8 @@ Successful response:
     "file_list_write_roots",
     "trash_restore",
     "tombstones",
-    "upload_maintenance"
+    "upload_maintenance",
+    "device_management"
   ]
 }
 ```
@@ -175,6 +178,7 @@ Validates and refreshes the idle session and returns its account context:
   "account_id": "fedcba9876543210fedcba9876543210",
   "username": "alice",
   "administrator": false,
+  "device_id": "11111111111111111111111111111111",
   "expires_unix": 1785600000,
   "capabilities": [
     "conditional_file_delete",
@@ -185,7 +189,8 @@ Validates and refreshes the idle session and returns its account context:
     "file_list_write_roots",
     "trash_restore",
     "tombstones",
-    "upload_maintenance"
+    "upload_maintenance",
+    "device_management"
   ]
 }
 ```
@@ -243,7 +248,9 @@ Content-Type: application/json
 {"device_id":"11111111111111111111111111111111","device_token":"OPAQUE_LONG_LIVED_SECRET"}
 ```
 
-The response contains the same session and identity fields as password login.
+The response contains the same session and identity fields as password login,
+with `device_id` populated with the refreshed device's identifier (`""` for a
+password-created session).
 An unknown, invalid, disabled, or revoked device returns `401`.
 
 Explicit sign-out revokes the device credential:
@@ -262,6 +269,73 @@ device is treated as successfully revoked. Successful revocation also removes
 short-lived sessions previously issued from that device credential. Clients
 must delete their local credential only after the server responds, then retain
 local files while marking the folder unbound.
+
+### Authenticated Device Inventory, Rename, And Remote Revocation
+
+Servers advertising `device_management` allow an authenticated user to inspect,
+rename, and remotely revoke any device credential belonging to their account
+without possessing the target device's secret token (for example, when a laptop
+is lost or retired).
+
+List authorized devices for the current account:
+
+```http
+GET /api/v1/auth/devices
+Authorization: Bearer SESSION_TOKEN
+```
+
+Response:
+
+```json
+{
+  "ok": true,
+  "account_id": "fedcba9876543210fedcba9876543210",
+  "username": "alice",
+  "session_device_id": "11111111111111111111111111111111",
+  "devices": [
+    {
+      "device_id": "11111111111111111111111111111111",
+      "device_name": "WORKSTATION-01",
+      "created_unix": 1785500000,
+      "last_used_unix": 1785599000,
+      "current_session": true
+    }
+  ]
+}
+```
+
+Neither `device_token` nor `token_hash` is ever returned. Devices are ordered
+with `current_session: true` first, followed by most recent `last_used_unix`.
+
+Rename an authorized device owned by the current account (1..128 UTF-8 bytes, no
+control characters):
+
+```http
+POST /api/v1/auth/devices/rename
+Authorization: Bearer SESSION_TOKEN
+Content-Type: application/json
+
+{"device_id":"11111111111111111111111111111111","device_name":"Office Desktop"}
+```
+
+Remotely revoke an authorized device owned by the current account (administrators
+may optionally include `"username":"bob"` to revoke a device belonging to
+another non-server-config user):
+
+```http
+POST /api/v1/auth/devices/revoke
+Authorization: Bearer SESSION_TOKEN
+Content-Type: application/json
+
+{"device_id":"22222222222222222222222222222222"}
+```
+
+Revocation atomically removes the credential from `.lazync/users.json` and
+immediately invalidates all active in-memory sessions that were refreshed by
+that `device_id`. When the revoked client next contacts the server, it receives
+`401`, clears only its stored device token, preserves all local files and its
+folder binding, and prompts the user to sign in again if needed. Unknown
+`device_id` values return `404`.
 
 ## Directory Permissions
 

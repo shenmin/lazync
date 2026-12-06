@@ -57,6 +57,53 @@ reset_release_directory()
     mkdir -p -- "$path"
 }
 
+verify_elf_abi_compatibility()
+{
+    local bin_path="$1"
+    local dynamic_section
+    local highest_glibc="none"
+    local max_glibc="${LAZYNC_MAX_GLIBC_VERSION:-2.35}"
+    local needed_lib
+    local sym_ver
+
+    command -v readelf >/dev/null 2>&1 || return 0
+    dynamic_section="$(LC_ALL=C readelf -d "$bin_path")"
+
+    if grep -E '\((RPATH|RUNPATH)\)' <<<"$dynamic_section" >/dev/null; then
+        printf '%s\n' "$dynamic_section" >&2
+        fail "The server binary contains an embedded RPATH or RUNPATH."
+    fi
+
+    while IFS= read -r needed_lib; do
+        [[ -n "$needed_lib" ]] || continue
+        case "$needed_lib" in
+            libc.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libm.so.6|ld-linux-x86-64.so.2)
+                ;;
+            *)
+                fail "Unexpected shared library dependency in server binary: $needed_lib"
+                ;;
+        esac
+    done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' <<<"$dynamic_section")
+
+    while IFS= read -r sym_ver; do
+        [[ -n "$sym_ver" ]] || continue
+        if [[ "$highest_glibc" = "none" ]] ||
+            [[ "$(printf '%s\n%s\n' "$highest_glibc" "$sym_ver" | sort -V | tail -n 1)" = "$sym_ver" ]]; then
+            highest_glibc="$sym_ver"
+        fi
+    done < <(LC_ALL=C readelf --version-info "$bin_path" 2>/dev/null |
+        grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
+        sed 's/^GLIBC_//' |
+        sort -u)
+
+    if [[ "$highest_glibc" != "none" ]] &&
+        [[ "$(printf '%s\n%s\n' "$max_glibc" "$highest_glibc" | sort -V | tail -n 1)" != "$max_glibc" ]]; then
+        fail "Server binary requires GLIBC_$highest_glibc, exceeding baseline GLIBC_$max_glibc."
+    fi
+
+    echo "ELF ABI compatibility check OK (max GLIBC requirement: $highest_glibc, ceiling: $max_glibc)"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --allow-dirty)
@@ -131,6 +178,7 @@ if ldd "$server_bin" 2>&1 | grep -F 'not found' >/dev/null; then
     ldd "$server_bin" >&2
     fail "The server binary has unresolved shared libraries."
 fi
+verify_elf_abi_compatibility "$server_bin"
 
 release_root="$root/build/release/linux"
 work_root="$release_root/work"

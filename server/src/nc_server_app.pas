@@ -146,6 +146,15 @@ type
             var response : TFPHTTPConnectionResponse; request_id : string);
         procedure handle_device_revoke(var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse; request_id : string);
+        procedure handle_devices_list(var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse; request_id : string;
+            const context : Tnc_auth_context);
+        procedure handle_devices_rename(var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse; request_id : string;
+            const context : Tnc_auth_context);
+        procedure handle_devices_revoke(var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse; request_id : string;
+            const context : Tnc_auth_context);
         procedure handle_session(var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse; request_id : string;
             const context : Tnc_auth_context);
@@ -245,6 +254,17 @@ type
             var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse;
             const context : Tnc_auth_context);
+        procedure handle_web_devices(var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse;
+            const context : Tnc_auth_context);
+        procedure handle_web_device_rename(
+            var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse;
+            const context : Tnc_auth_context);
+        procedure handle_web_device_revoke(
+            var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse;
+            const context : Tnc_auth_context);
         procedure handle_web_users(var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse;
             const context : Tnc_auth_context);
@@ -258,6 +278,10 @@ type
             var response : TFPHTTPConnectionResponse;
             const context : Tnc_auth_context);
         procedure handle_web_user_delete(var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse;
+            const context : Tnc_auth_context);
+        procedure handle_web_admin_device_revoke(
+            var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse;
             const context : Tnc_auth_context);
         procedure handle_not_found(var response : TFPHTTPConnectionResponse; request_id : string);
@@ -889,6 +913,7 @@ begin
     result.Add('trash_restore');
     result.Add('tombstones');
     result.Add('upload_maintenance');
+    result.Add('device_management');
 end;
 
 
@@ -2681,6 +2706,7 @@ begin
             json.Add('instance_id', f_instance_id);
             json.Add('account_id', context.account_id);
             json.Add('username', context.username);
+            json.Add('device_id', context.device_id);
             json.Add('administrator', context.administrator);
             json.Add('server_version', nc_version_text);
             json.Add('protocol_version', nc_protocol_version);
@@ -2871,6 +2897,7 @@ begin
             json.Add('instance_id', f_instance_id);
             json.Add('account_id', context.account_id);
             json.Add('username', context.username);
+            json.Add('device_id', context.device_id);
             json.Add('administrator', context.administrator);
             json.Add('server_version', nc_version_text);
             json.Add('protocol_version', nc_protocol_version);
@@ -2971,6 +2998,148 @@ begin
     end;
 end;
 
+procedure Tnc_http_server.handle_devices_list(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse; request_id : string;
+    const context : Tnc_auth_context);
+var
+    device_item : TJSONObject;
+    devices : Tnc_auth_device_infos;
+    devices_json : TJSONArray;
+    index : Integer;
+    json : TJSONObject;
+    target_username : string;
+    user_info : Tnc_auth_user_info;
+begin
+    if UpperCase(request.Method) <> 'GET' then
+    begin
+        send_method_not_allowed(response, 'GET', request_id);
+        exit;
+    end;
+
+    target_username := Trim(request.QueryFields.Values['username']);
+
+    if target_username = '' then
+    begin
+        target_username := context.username;
+    end;
+
+    devices := f_auth.list_devices(context, target_username);
+
+    if f_auth.get_user(target_username, user_info) then
+    begin
+        target_username := user_info.username;
+    end;
+
+    devices_json := TJSONArray.Create;
+    json := TJSONObject.Create;
+    try
+        for index := 0 to Length(devices) - 1 do
+        begin
+            device_item := TJSONObject.Create;
+            device_item.Add('device_id', devices[index].device_id);
+            device_item.Add('device_name', devices[index].name);
+            device_item.Add('created_unix', devices[index].created_unix);
+            device_item.Add('last_used_unix', devices[index].last_used_unix);
+            device_item.Add('current_session', devices[index].current_session);
+            devices_json.Add(device_item);
+        end;
+
+        json.Add('ok', true);
+        json.Add('username', target_username);
+        json.Add('current_device_id', context.device_id);
+        json.Add('devices', devices_json);
+        devices_json := nil;
+        send_json(response, 200, json.AsJSON);
+    finally
+        devices_json.Free;
+        json.Free;
+    end;
+end;
+
+procedure Tnc_http_server.handle_devices_rename(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse; request_id : string;
+    const context : Tnc_auth_context);
+var
+    body_json : TJSONObject;
+    device_id : string;
+    device_name : string;
+    json : TJSONObject;
+    target_username : string;
+begin
+    if UpperCase(request.Method) <> 'POST' then
+    begin
+        send_method_not_allowed(response, 'POST', request_id);
+        exit;
+    end;
+
+    body_json := nc_json_request_object(request);
+    try
+        device_id := LowerCase(Trim(body_json.Get('device_id', '')));
+        device_name := Trim(body_json.Get('device_name', ''));
+        target_username := Trim(body_json.Get('username', ''));
+    finally
+        body_json.Free;
+    end;
+
+    f_auth.rename_device(context, target_username, device_id, device_name);
+    f_logger.info('Device renamed by ' + context.username + ': ' + device_id);
+    json := TJSONObject.Create;
+    try
+        json.Add('ok', true);
+        json.Add('device_id', device_id);
+        json.Add('device_name', device_name);
+        send_json(response, 200, json.AsJSON);
+    finally
+        json.Free;
+    end;
+end;
+
+procedure Tnc_http_server.handle_devices_revoke(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse; request_id : string;
+    const context : Tnc_auth_context);
+var
+    body_json : TJSONObject;
+    device_id : string;
+    json : TJSONObject;
+    revoked : Boolean;
+    target_username : string;
+begin
+    if UpperCase(request.Method) <> 'POST' then
+    begin
+        send_method_not_allowed(response, 'POST', request_id);
+        exit;
+    end;
+
+    body_json := nc_json_request_object(request);
+    try
+        device_id := LowerCase(Trim(body_json.Get('device_id', '')));
+        target_username := Trim(body_json.Get('username', ''));
+    finally
+        body_json.Free;
+    end;
+
+    revoked := f_auth.revoke_device_by_id(context, target_username, device_id);
+
+    if revoked then
+    begin
+        f_logger.info('Device revoked by ' + context.username + ': ' +
+            device_id);
+    end;
+
+    json := TJSONObject.Create;
+    try
+        json.Add('ok', true);
+        json.Add('device_id', device_id);
+        json.Add('revoked', revoked);
+        send_json(response, 200, json.AsJSON);
+    finally
+        json.Free;
+    end;
+end;
+
 procedure Tnc_http_server.handle_session(var request : TFPHTTPConnectionRequest;
     var response : TFPHTTPConnectionResponse; request_id : string;
     const context : Tnc_auth_context);
@@ -2992,6 +3161,7 @@ begin
         json.Add('instance_id', f_instance_id);
         json.Add('account_id', context.account_id);
         json.Add('username', context.username);
+        json.Add('device_id', context.device_id);
         json.Add('administrator', context.administrator);
         json.Add('expires_unix', context.expires_unix);
         json.Add('capabilities', nc_create_capabilities_json);
@@ -4794,6 +4964,105 @@ begin
         '&restored=' + HTTPEncode(restored_path));
 end;
 
+procedure Tnc_http_server.handle_web_devices(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse;
+    const context : Tnc_auth_context);
+var
+    devices : Tnc_auth_device_infos;
+    lang : string;
+    notice_kind : string;
+begin
+    lang := nc_web_lang(request, f_config);
+
+    if UpperCase(request.Method) <> 'GET' then
+    begin
+        response.CustomHeaders.Values['Allow'] := 'GET';
+        send_web_error(response, 405, 'Method not allowed.', lang);
+        exit;
+    end;
+
+    notice_kind := '';
+
+    if request.QueryFields.Values['saved'] = '1' then
+    begin
+        notice_kind := 'saved';
+    end
+    else if request.QueryFields.Values['revoked'] = '1' then
+    begin
+        notice_kind := 'revoked';
+    end;
+
+    devices := f_auth.list_devices(context, context.username);
+    send_html(response, 200, nc_render_devices_page(lang, devices,
+        notice_kind, context));
+end;
+
+procedure Tnc_http_server.handle_web_device_rename(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse;
+    const context : Tnc_auth_context);
+var
+    device_id : string;
+    device_name : string;
+    lang : string;
+begin
+    lang := nc_web_lang(request, f_config);
+
+    if UpperCase(request.Method) <> 'POST' then
+    begin
+        response.CustomHeaders.Values['Allow'] := 'POST';
+        send_web_error(response, 405, 'Method not allowed.', lang);
+        exit;
+    end;
+
+    require_csrf(request, context);
+    device_id := LowerCase(Trim(request.ContentFields.Values['device_id']));
+    device_name := Trim(request.ContentFields.Values['device_name']);
+    f_auth.rename_device(context, context.username, device_id, device_name);
+    f_logger.info('Web device renamed by ' + context.username + ': ' +
+        device_id);
+    redirect_see_other(response, '/web/devices?lang=' + HTTPEncode(lang) +
+        '&saved=1');
+end;
+
+procedure Tnc_http_server.handle_web_device_revoke(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse;
+    const context : Tnc_auth_context);
+var
+    device_id : string;
+    lang : string;
+begin
+    lang := nc_web_lang(request, f_config);
+
+    if UpperCase(request.Method) <> 'POST' then
+    begin
+        response.CustomHeaders.Values['Allow'] := 'POST';
+        send_web_error(response, 405, 'Method not allowed.', lang);
+        exit;
+    end;
+
+    require_csrf(request, context);
+    device_id := LowerCase(Trim(request.ContentFields.Values['device_id']));
+
+    if f_auth.revoke_device_by_id(context, context.username, device_id) then
+    begin
+        f_logger.info('Web device revoked by ' + context.username + ': ' +
+            device_id);
+    end;
+
+    if (context.device_id <> '') and SameText(device_id, context.device_id) then
+    begin
+        clear_session_cookie(response);
+        redirect_see_other(response, '/web/login?lang=' + HTTPEncode(lang));
+        exit;
+    end;
+
+    redirect_see_other(response, '/web/devices?lang=' + HTTPEncode(lang) +
+        '&revoked=1');
+end;
+
 procedure Tnc_http_server.handle_web_users(
     var request : TFPHTTPConnectionRequest;
     var response : TFPHTTPConnectionResponse;
@@ -4861,7 +5130,9 @@ procedure Tnc_http_server.handle_web_user_edit(
     var response : TFPHTTPConnectionResponse;
     const context : Tnc_auth_context);
 var
+    devices : Tnc_auth_device_infos;
     lang : string;
+    notice_kind : string;
     user_info : Tnc_auth_user_info;
 begin
     if not context.administrator then
@@ -4885,9 +5156,16 @@ begin
     end;
 
     require_config_admin_mutable(user_info.username);
+    notice_kind := '';
 
+    if request.QueryFields.Values['revoked'] = '1' then
+    begin
+        notice_kind := 'revoked';
+    end;
+
+    devices := f_auth.list_devices(context, user_info.username);
     send_html(response, 200, nc_render_user_edit_page(lang, user_info,
-        context));
+        devices, notice_kind, context));
 end;
 
 procedure Tnc_http_server.handle_web_user_update(
@@ -4961,6 +5239,53 @@ begin
     f_auth.delete_user(username);
     f_logger.info('User deleted by ' + context.username + ': ' + username);
     redirect_see_other(response, '/web/admin/users?lang=' + HTTPEncode(lang));
+end;
+
+procedure Tnc_http_server.handle_web_admin_device_revoke(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse;
+    const context : Tnc_auth_context);
+var
+    device_id : string;
+    lang : string;
+    user_info : Tnc_auth_user_info;
+    username : string;
+begin
+    if not context.administrator then
+    begin
+        nc_raise_error(nc_error_forbidden,
+            'Administrator access is required.', 403);
+    end;
+
+    lang := nc_web_lang(request, f_config);
+
+    if UpperCase(request.Method) <> 'POST' then
+    begin
+        response.CustomHeaders.Values['Allow'] := 'POST';
+        send_web_error(response, 405, 'Method not allowed.', lang);
+        exit;
+    end;
+
+    require_csrf(request, context);
+    username := Trim(request.ContentFields.Values['username']);
+    device_id := LowerCase(Trim(request.ContentFields.Values['device_id']));
+
+    if not f_auth.get_user(username, user_info) then
+    begin
+        nc_raise_error(nc_error_not_found, 'User not found.', 404);
+    end;
+
+    require_config_admin_mutable(user_info.username);
+
+    if f_auth.revoke_device_by_id(context, user_info.username, device_id) then
+    begin
+        f_logger.info('Admin ' + context.username + ' revoked device ' +
+            device_id + ' of user ' + user_info.username);
+    end;
+
+    redirect_see_other(response, '/web/admin/users/edit?lang=' +
+        HTTPEncode(lang) + '&username=' + HTTPEncode(user_info.username) +
+        '&revoked=1');
 end;
 
 procedure Tnc_http_server.handle_not_found(var response : TFPHTTPConnectionResponse;
@@ -5041,6 +5366,18 @@ begin
             else if (path = '/api/v1/auth/device') then
             begin
                 handle_device_issue(request, response, request_id, context);
+            end
+            else if (path = '/api/v1/auth/devices') then
+            begin
+                handle_devices_list(request, response, request_id, context);
+            end
+            else if (path = '/api/v1/auth/devices/rename') then
+            begin
+                handle_devices_rename(request, response, request_id, context);
+            end
+            else if (path = '/api/v1/auth/devices/revoke') then
+            begin
+                handle_devices_revoke(request, response, request_id, context);
             end
             else if (path = '/api/v1/path/validate') then
             begin
@@ -5201,6 +5538,18 @@ begin
             begin
                 handle_web_trash_restore(request, response, context);
             end
+            else if (path = '/web/devices') then
+            begin
+                handle_web_devices(request, response, context);
+            end
+            else if (path = '/web/devices/rename') then
+            begin
+                handle_web_device_rename(request, response, context);
+            end
+            else if (path = '/web/devices/revoke') then
+            begin
+                handle_web_device_revoke(request, response, context);
+            end
             else if (path = '/web/admin/users') then
             begin
                 handle_web_users(request, response, context);
@@ -5220,6 +5569,10 @@ begin
             else if (path = '/web/admin/users/delete') then
             begin
                 handle_web_user_delete(request, response, context);
+            end
+            else if (path = '/web/admin/users/devices/revoke') then
+            begin
+                handle_web_admin_device_revoke(request, response, context);
             end
             else
             begin

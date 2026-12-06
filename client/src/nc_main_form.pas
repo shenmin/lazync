@@ -108,11 +108,14 @@ type
         f_file_list : TListView;
 
         f_folder_label : TLabel;
+        f_device_name_label : TLabel;
         f_proxy_label : TLabel;
         f_folder_edit : TEdit;
+        f_device_name_edit : TEdit;
         f_proxy_edit : TEdit;
         f_browse_button : TButton;
         f_save_button : TButton;
+        f_devices_button : TButton;
         f_startup_check : TCheckBox;
         f_settings_status_label : TLabel;
 
@@ -125,6 +128,7 @@ type
         f_queue_panel : TPanel;
         f_queue_header_panel : TPanel;
         f_queue_summary_label : TLabel;
+        f_queue_details_button : TButton;
         f_queue_retry_button : TButton;
         f_queue_cancel_button : TButton;
         f_queue_ignore_button : TButton;
@@ -166,6 +170,7 @@ type
         function health_url : string;
         function device_issue_url : string;
         function device_refresh_url : string;
+        function device_rename_url : string;
         function device_revoke_url : string;
         procedure invalidate_device_credential;
         function is_cn : Boolean;
@@ -241,9 +246,11 @@ type
         procedure on_remove_filter_click(sender : TObject);
         procedure on_queue_select_item(sender : TObject; item : TListItem;
             selected : Boolean);
+        procedure on_queue_details_click(sender : TObject);
         procedure on_queue_retry_click(sender : TObject);
         procedure on_queue_cancel_click(sender : TObject);
         procedure on_queue_ignore_click(sender : TObject);
+        procedure on_manage_devices_click(sender : TObject);
         procedure on_save_settings_click(sender : TObject);
         procedure on_sync_timer(sender : TObject);
         procedure on_test_click(sender : TObject);
@@ -278,6 +285,7 @@ uses
     nc_auth_protocol,
     nc_certificate_dialog,
     nc_delete_confirm_dialog,
+    nc_device_dialog,
     nc_errors,
     nc_file_ops,
     nc_filter_rules,
@@ -286,7 +294,8 @@ uses
     nc_path_rules,
     nc_secure_credentials,
     nc_single_instance,
-    nc_version
+    nc_version,
+    nc_work_item_dialog
     {$IFDEF WINDOWS}
     , CommCtrl
     , ShellApi
@@ -750,21 +759,28 @@ begin
     f_login_status_label.Width := right_edge - field_left;
     f_login_status_label.Height := 50;
 
-    label_width := form_label_width(f_proxy_label);
+    label_width := form_label_width(f_device_name_label);
+    if form_label_width(f_proxy_label) > label_width then
+    begin
+        label_width := form_label_width(f_proxy_label);
+    end;
     field_left := nc_page_horizontal_margin + label_width +
         nc_control_horizontal_gap;
     right_edge := f_settings_tab.ClientWidth - nc_page_horizontal_margin;
 
-    position_form_label(f_proxy_label, field_left, 20);
-    f_proxy_edit.SetBounds(field_left, 20, right_edge - field_left, 30);
+    position_form_label(f_device_name_label, field_left, 20);
+    f_device_name_edit.SetBounds(field_left, 20, right_edge - field_left, 30);
+    position_form_label(f_proxy_label, field_left, 58);
+    f_proxy_edit.SetBounds(field_left, 58, right_edge - field_left, 30);
     control_width := 0;
     control_height := 0;
     f_startup_check.GetPreferredSize(control_width, control_height);
     f_startup_check.AutoSize := false;
-    f_startup_check.SetBounds(field_left, 60 +
+    f_startup_check.SetBounds(field_left, 98 +
         (28 - control_height) div 2, control_width, control_height);
-    f_save_button.SetBounds(field_left, 102, 160, 34);
-    f_settings_status_label.SetBounds(field_left, 150,
+    f_save_button.SetBounds(field_left, 140, 160, 34);
+    f_devices_button.SetBounds(field_left + 172, 140, 180, 34);
+    f_settings_status_label.SetBounds(field_left, 188,
         right_edge - field_left, 54);
 
     right_edge := f_files_tab.ClientWidth - nc_page_horizontal_margin;
@@ -798,16 +814,18 @@ begin
         content_width, content_height);
 
     if Assigned(f_queue_header_panel) and
-        (f_queue_header_panel.ClientWidth > 320) then
+        (f_queue_header_panel.ClientWidth > 400) then
     begin
         right_edge := f_queue_header_panel.ClientWidth;
-        f_queue_ignore_button.SetBounds(right_edge - 88, 2, 88, 30);
+        f_queue_ignore_button.SetBounds(right_edge - 84, 2, 84, 30);
         f_queue_cancel_button.SetBounds(
-            f_queue_ignore_button.Left - 8 - 88, 2, 88, 30);
+            f_queue_ignore_button.Left - 8 - 84, 2, 84, 30);
         f_queue_retry_button.SetBounds(
-            f_queue_cancel_button.Left - 8 - 102, 2, 102, 30);
+            f_queue_cancel_button.Left - 8 - 96, 2, 96, 30);
+        f_queue_details_button.SetBounds(
+            f_queue_retry_button.Left - 8 - 88, 2, 88, 30);
         f_queue_summary_label.SetBounds(0, 7,
-            f_queue_retry_button.Left - 12, 22);
+            f_queue_details_button.Left - 10, 22);
     end;
 end;
 
@@ -947,33 +965,50 @@ end;
 
 procedure Tnc_main_form.build_settings_tab;
 begin
+    f_device_name_label := TLabel.Create(self);
+    f_device_name_label.Parent := f_settings_tab;
+    configure_form_label(f_device_name_label, 20);
+
+    f_device_name_edit := TEdit.Create(self);
+    f_device_name_edit.Parent := f_settings_tab;
+    f_device_name_edit.SetBounds(nc_form_field_left, 20,
+        nc_form_field_width, 30);
+    f_device_name_edit.Anchors := [akLeft, akTop, akRight];
+    f_device_name_edit.MaxLength := nc_max_client_device_name_bytes;
+
     f_proxy_label := TLabel.Create(self);
     f_proxy_label.Parent := f_settings_tab;
-    configure_form_label(f_proxy_label, 20);
+    configure_form_label(f_proxy_label, 58);
 
     f_proxy_edit := TEdit.Create(self);
     f_proxy_edit.Parent := f_settings_tab;
-    f_proxy_edit.SetBounds(nc_form_field_left, 20,
+    f_proxy_edit.SetBounds(nc_form_field_left, 58,
         nc_form_field_width, 30);
     f_proxy_edit.Anchors := [akLeft, akTop, akRight];
     f_proxy_edit.OnChange := @on_credentials_change;
 
     f_startup_check := TCheckBox.Create(self);
     f_startup_check.Parent := f_settings_tab;
-    f_startup_check.SetBounds(nc_form_field_left, 60, 520, 28);
+    f_startup_check.SetBounds(nc_form_field_left, 98, 520, 28);
     f_startup_check.AutoSize := true;
 
     f_save_button := TButton.Create(self);
     f_save_button.Parent := f_settings_tab;
-    f_save_button.SetBounds(nc_form_field_left, 102, 160, 34);
+    f_save_button.SetBounds(nc_form_field_left, 140, 160, 34);
     f_save_button.OnClick := @on_save_settings_click;
+
+    f_devices_button := TButton.Create(self);
+    f_devices_button.Parent := f_settings_tab;
+    f_devices_button.SetBounds(nc_form_field_left + 172, 140, 180, 34);
+    f_devices_button.Enabled := false;
+    f_devices_button.OnClick := @on_manage_devices_click;
 
     f_settings_status_label := TLabel.Create(self);
     f_settings_status_label.Parent := f_settings_tab;
     f_settings_status_label.Anchors := [akLeft, akTop, akRight];
     f_settings_status_label.AutoSize := false;
     f_settings_status_label.WordWrap := true;
-    f_settings_status_label.SetBounds(nc_form_field_left, 150, 600, 54);
+    f_settings_status_label.SetBounds(nc_form_field_left, 188, 600, 54);
 end;
 
 procedure Tnc_main_form.build_filters_tab;
@@ -1039,21 +1074,27 @@ begin
     f_queue_summary_label.AutoSize := false;
     f_queue_summary_label.Font.Color := clGrayText;
 
+    f_queue_details_button := TButton.Create(self);
+    f_queue_details_button.Parent := f_queue_header_panel;
+    f_queue_details_button.SetBounds(342, 2, 88, 30);
+    f_queue_details_button.Enabled := false;
+    f_queue_details_button.OnClick := @on_queue_details_click;
+
     f_queue_retry_button := TButton.Create(self);
     f_queue_retry_button.Parent := f_queue_header_panel;
-    f_queue_retry_button.SetBounds(430, 2, 102, 30);
+    f_queue_retry_button.SetBounds(438, 2, 96, 30);
     f_queue_retry_button.Enabled := false;
     f_queue_retry_button.OnClick := @on_queue_retry_click;
 
     f_queue_cancel_button := TButton.Create(self);
     f_queue_cancel_button.Parent := f_queue_header_panel;
-    f_queue_cancel_button.SetBounds(540, 2, 88, 30);
+    f_queue_cancel_button.SetBounds(542, 2, 84, 30);
     f_queue_cancel_button.Enabled := false;
     f_queue_cancel_button.OnClick := @on_queue_cancel_click;
 
     f_queue_ignore_button := TButton.Create(self);
     f_queue_ignore_button.Parent := f_queue_header_panel;
-    f_queue_ignore_button.SetBounds(636, 2, 88, 30);
+    f_queue_ignore_button.SetBounds(634, 2, 84, 30);
     f_queue_ignore_button.Enabled := false;
     f_queue_ignore_button.OnClick := @on_queue_ignore_click;
 
@@ -1068,6 +1109,7 @@ begin
     f_queue_list.Font.Name := nc_ui_font_name;
     f_queue_list.Font.Size := 9;
     f_queue_list.OnSelectItem := @on_queue_select_item;
+    f_queue_list.OnDblClick := @on_queue_details_click;
 
     column := f_queue_list.Columns.Add;
     column.Caption := 'Path';
@@ -1179,6 +1221,7 @@ begin
         f_server_edit.Text := f_config.server_url;
         f_username_edit.Text := f_config.username;
         f_folder_edit.Text := f_config.sync_folder;
+        f_device_name_edit.Text := f_config.device_name;
         f_proxy_edit.Text := f_config.proxy_url;
         f_startup_check.Checked := f_config.start_with_windows;
         f_filter_list.Items.Assign(f_config.filters);
@@ -1296,6 +1339,7 @@ begin
     f_refresh_button.ShowHint := true;
     f_files_up_button.Hint := ui_text('Go to the parent folder', '返回上一级目录');
     f_folder_label.Caption := ui_text('Managed folder', '托管目录');
+    f_device_name_label.Caption := ui_text('Device name', '设备名称');
     f_proxy_label.Caption := ui_text('HTTP proxy', 'HTTP 代理');
     if f_config.has_binding then
     begin
@@ -1308,11 +1352,14 @@ begin
     f_startup_check.Caption := ui_text('Start Lazync when Windows starts',
         'Windows 启动时运行 Lazync');
     f_save_button.Caption := ui_text('Save settings', '保存设置');
+    f_devices_button.Caption := ui_text('Manage devices...',
+        '管理已授权设备...');
     f_add_filter_button.Caption := ui_text('Add', '添加');
     f_remove_filter_button.Caption := ui_text('Remove', '删除');
     f_file_list.Columns[0].Caption := ui_text('Name', '名称');
     f_file_list.Columns[1].Caption := ui_text('Size', '大小');
     f_file_list.Columns[2].Caption := ui_text('Modified', '修改时间');
+    f_queue_details_button.Caption := ui_text('Details...', '详情...');
     f_queue_retry_button.Caption := ui_text('Retry now', '立即重试');
     f_queue_cancel_button.Caption := ui_text('Cancel', '取消');
     f_queue_ignore_button.Caption := ui_text('Ignore', '忽略');
@@ -1464,6 +1511,11 @@ end;
 function Tnc_main_form.device_refresh_url : string;
 begin
     result := server_base_url + '/api/v1/auth/device/refresh';
+end;
+
+function Tnc_main_form.device_rename_url : string;
+begin
+    result := server_base_url + '/api/v1/auth/devices/rename';
 end;
 
 function Tnc_main_form.device_revoke_url : string;
@@ -2223,6 +2275,8 @@ begin
     f_authenticated := value;
     f_refresh_button.Enabled := value and (not f_busy);
     f_file_list.Enabled := value and (not f_busy);
+    f_devices_button.Enabled := value and (not f_busy) and
+        f_config.has_binding;
 
     if value then
     begin
@@ -2347,7 +2401,9 @@ begin
             end;
 
             f_username_edit.Text := f_config.account.username;
+            f_device_name_edit.Text := f_config.device_name;
             f_proxy_edit.Text := f_config.account.proxy_url;
+            f_devices_button.Enabled := (not f_busy) and f_authenticated;
             f_folder_edit.Text := f_config.active_binding.local_root;
             f_filter_list.Items.Assign(f_config.active_binding.filters);
             f_login_tab.Caption := ui_text('Account', '账号');
@@ -2372,6 +2428,7 @@ begin
         end
         else
         begin
+            f_devices_button.Enabled := false;
             f_login_tab.Caption := ui_text('Login', '登录');
             f_login_button.Caption := ui_text('Sign in', '登录');
         end;
@@ -2388,11 +2445,14 @@ begin
     f_server_edit.Enabled := not value;
     f_username_edit.Enabled := not value;
     f_password_edit.Enabled := not value;
+    f_device_name_edit.Enabled := not value;
     f_proxy_edit.Enabled := not value;
     f_folder_edit.Enabled := not value;
     f_test_button.Enabled := not value;
     f_login_button.Enabled := not value;
     f_unlink_button.Enabled := not value;
+    f_devices_button.Enabled := (not value) and f_authenticated and
+        f_config.has_binding;
     f_browse_button.Enabled := (not value) and
         ((not f_config.has_binding) or DirectoryExists(f_folder_edit.Text));
     f_refresh_button.Enabled := (not value) and f_authenticated;
@@ -2669,13 +2729,7 @@ begin
         begin
             url := device_issue_url;
             session_token := f_session_token;
-            device_name := Trim(SysUtils.GetEnvironmentVariable(
-                'COMPUTERNAME'));
-
-            if device_name = '' then
-            begin
-                device_name := 'Lazync client';
-            end;
+            device_name := f_config.device_name;
         end;
 
         nc_http_task_device_refresh:
@@ -2688,6 +2742,19 @@ begin
             url := device_refresh_url;
             device_id := f_config.account.device_id;
             device_token := f_device_token;
+        end;
+
+        nc_http_task_device_rename:
+        begin
+            if not f_config.has_binding then
+            begin
+                exit;
+            end;
+
+            url := device_rename_url;
+            session_token := f_session_token;
+            device_id := f_config.account.device_id;
+            device_name := f_config.device_name;
         end;
 
         nc_http_task_device_revoke:
@@ -2713,6 +2780,12 @@ begin
     if ((kind = nc_http_task_device_refresh) or
         (kind = nc_http_task_device_revoke)) and
         ((device_id = '') or (device_token = '')) then
+    begin
+        exit;
+    end;
+
+    if (kind = nc_http_task_device_rename) and
+        ((session_token = '') or (device_id = '') or (device_name = '')) then
     begin
         exit;
     end;
@@ -3043,6 +3116,23 @@ begin
                     f_pending_device_id := '';
                     f_pending_device_token := '';
                     f_unbind_pending := false;
+                end;
+
+                nc_http_task_device_rename:
+                begin
+                    if response.status_code = 404 then
+                    begin
+                        append_activity(ui_text(
+                            'Device name saved locally (server does not support remote device rename yet).',
+                            '设备名称已在本地保存（服务端尚未支持远程重命名接口）。'));
+                    end
+                    else
+                    begin
+                        append_activity(ui_text(
+                            'Unable to update the device name on the server: ',
+                            '无法同步更新服务端设备名称：') +
+                            response.error_message);
+                    end;
                 end;
 
                 nc_http_task_entries:
@@ -3521,6 +3611,14 @@ begin
                     f_unbind_pending := false;
                 end;
 
+                nc_http_task_device_rename:
+                begin
+                    persist_pending_certificate_pin;
+                    append_activity(ui_text(
+                        'Device name updated on server.',
+                        '服务端设备名称已更新。'));
+                end;
+
                 nc_http_task_logout:
                 begin
                     f_session_token := '';
@@ -3605,6 +3703,7 @@ begin
 
             nc_http_task_device_issue,
             nc_http_task_device_refresh,
+            nc_http_task_device_rename,
             nc_http_task_device_revoke,
             nc_http_task_logout:
                 start_device_request(retry_kind);
@@ -4337,6 +4436,9 @@ begin
 end;
 
 procedure Tnc_main_form.on_save_settings_click(sender : TObject);
+var
+    name_changed : Boolean;
+    new_device_name : string;
 begin
     try
         if not f_config.has_binding then
@@ -4346,6 +4448,19 @@ begin
                 '请先登录并绑定本地目录。'));
         end;
 
+        if Trim(f_device_name_edit.Text) = '' then
+        begin
+            new_device_name := nc_default_client_device_name;
+        end
+        else
+        begin
+            new_device_name := nc_normalize_client_device_name(
+                f_device_name_edit.Text);
+        end;
+
+        name_changed := f_config.device_name <> new_device_name;
+        f_config.device_name := new_device_name;
+        f_device_name_edit.Text := new_device_name;
         f_config.account.proxy_url := Trim(f_proxy_edit.Text);
         f_config.last_proxy_url := Trim(f_proxy_edit.Text);
         f_config.start_with_windows := f_startup_check.Checked;
@@ -4356,6 +4471,11 @@ begin
         if f_authenticated then
         begin
             start_sync;
+
+            if name_changed and (not f_busy) then
+            begin
+                start_device_request(nc_http_task_device_rename);
+            end;
         end;
         f_settings_status_label.Caption := ui_text('Settings saved.', '设置已保存。');
         append_activity(ui_text('Settings saved.', '设置已保存。'));
@@ -4365,6 +4485,51 @@ begin
             f_settings_status_label.Caption := ui_text('Save failed: ', '保存失败：') +
                 err.Message;
             append_activity(f_settings_status_label.Caption);
+        end;
+    end;
+end;
+
+procedure Tnc_main_form.on_manage_devices_click(sender : TObject);
+var
+    updated_name : string;
+begin
+    if Assigned(sender) then
+    begin
+    end;
+
+    if (not f_authenticated) or (not f_config.has_binding) or f_busy then
+    begin
+        exit;
+    end;
+
+    updated_name := f_config.device_name;
+    Inc(f_modal_depth);
+    try
+        nc_show_device_manager_dialog(self, server_base_url,
+            f_session_token, current_ca_file,
+            current_certificate_pin_sha256, Trim(f_proxy_edit.Text),
+            f_config.account.device_id, is_cn, updated_name);
+    finally
+        Dec(f_modal_depth);
+    end;
+
+    if f_shutdown_pending then
+    begin
+        exit;
+    end;
+
+    if (updated_name <> '') and (updated_name <> f_config.device_name) then
+    begin
+        try
+            f_config.device_name := nc_normalize_client_device_name(
+                updated_name);
+            f_device_name_edit.Text := f_config.device_name;
+            f_config.save;
+        except
+            on err : Exception do
+            begin
+                append_activity('Configuration error: ' + err.Message);
+            end;
         end;
     end;
 end;
@@ -4792,6 +4957,7 @@ end;
 procedure Tnc_main_form.update_queue_buttons;
 var
     has_engine : Boolean;
+    has_selection : Boolean;
     item : Tnc_work_item_snapshot;
 begin
     if not Assigned(f_queue_retry_button) then
@@ -4799,9 +4965,16 @@ begin
         exit;
     end;
 
-    has_engine := Assigned(f_sync_engine) and (not f_sync_paused);
+    has_selection := Assigned(f_sync_engine) and selected_work_item(item);
 
-    if (not has_engine) or (not selected_work_item(item)) then
+    if Assigned(f_queue_details_button) then
+    begin
+        f_queue_details_button.Enabled := has_selection;
+    end;
+
+    has_engine := has_selection and (not f_sync_paused);
+
+    if not has_engine then
     begin
         f_queue_retry_button.Enabled := false;
         f_queue_cancel_button.Enabled := false;
@@ -4937,6 +5110,66 @@ begin
     end;
 
     update_queue_buttons;
+end;
+
+procedure Tnc_main_form.on_queue_details_click(sender : TObject);
+var
+    dialog_action : Tnc_work_item_dialog_action;
+    item : Tnc_work_item_snapshot;
+begin
+    if Assigned(sender) then
+    begin
+    end;
+
+    if (not Assigned(f_sync_engine)) or (not selected_work_item(item)) then
+    begin
+        exit;
+    end;
+
+    Inc(f_modal_depth);
+    try
+        dialog_action := nc_show_work_item_dialog(self, item,
+            Trim(f_folder_edit.Text), not f_sync_paused, is_cn);
+    finally
+        Dec(f_modal_depth);
+    end;
+
+    if f_shutdown_pending or (not Assigned(f_sync_engine)) then
+    begin
+        exit;
+    end;
+
+    case dialog_action of
+        nc_work_dialog_retry:
+        begin
+            if f_sync_engine.retry_work_item(item.item_id) then
+            begin
+                append_activity(ui_text('Retry requested: ',
+                    '已请求立即重试：') + item.relative_path);
+                refresh_work_queue_ui(true);
+            end;
+        end;
+
+        nc_work_dialog_cancel:
+        begin
+            if f_sync_engine.cancel_work_item(item.item_id) then
+            begin
+                append_activity(ui_text('Cancelled queue item: ',
+                    '已取消队列项：') + item.relative_path);
+                refresh_work_queue_ui(true);
+            end;
+        end;
+
+        nc_work_dialog_ignore:
+        begin
+            if f_sync_engine.ignore_work_item(item.item_id) then
+            begin
+                append_activity(ui_text('Ignored queue item: ',
+                    '已忽略队列项：') + item.relative_path);
+                refresh_work_queue_ui(true);
+            end;
+        end;
+    end;
 end;
 
 procedure Tnc_main_form.on_queue_retry_click(sender : TObject);

@@ -16,6 +16,7 @@ type
         nc_http_task_device_issue,
         nc_http_task_device_refresh,
         nc_http_task_device_revoke,
+        nc_http_task_device_rename,
         nc_http_task_logout,
         nc_http_task_session,
         nc_http_task_entries
@@ -168,6 +169,18 @@ begin
                 try
                     json.Add('device_id', f_device_id);
                     json.Add('device_token', f_device_token);
+                    f_response := client.post_json(f_url,
+                        RawByteString(json.AsJSON), f_timeout_ms);
+                finally
+                    json.Free;
+                end;
+            end
+            else if f_kind = nc_http_task_device_rename then
+            begin
+                json := TJSONObject.Create;
+                try
+                    json.Add('device_id', f_device_id);
+                    json.Add('device_name', f_device_name);
                     f_response := client.post_json(f_url,
                         RawByteString(json.AsJSON), f_timeout_ms);
                 finally

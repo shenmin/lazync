@@ -28,11 +28,25 @@ The server refuses a non-loopback HTTP listener unless
 `allow_insecure_http=1`. That override is for isolated diagnostics only. The
 Windows client still refuses to send a password over such a connection.
 
-## Requirements
+## Requirements And Linux Compatibility Matrix
 
-- A Linux x86_64 host. Release packages are built and tested on Ubuntu 22.04
-  (glibc 2.35). An older NAS must use a package built and tested against an
-  equal or older glibc baseline.
+- A Linux x86_64 host. Release packages are built on Ubuntu 22.04 LTS and
+  automatically checked during packaging so that `lazync_server` carries no
+  embedded `RPATH`/`RUNPATH`, links only base C runtime libraries (`libc`,
+  `libpthread`, `libdl`), and requires symbol versions no newer than
+  `GLIBC_2.35` (typically `GLIBC_2.34`).
+- Supported x86_64 Linux distributions for the standard binary archive (with
+  system `openssl` / `libssl3` installed when built-in HTTPS is enabled):
+  - Ubuntu 22.04 LTS, 24.04 LTS, and newer (`glibc >= 2.35`)
+  - Debian 12 (Bookworm) and newer (`glibc >= 2.36`)
+  - RHEL 9, Rocky Linux 9, and AlmaLinux 9 when the packaged binary's maximum
+    symbol requirement reported at package time is `<= GLIBC_2.34`, or when
+    rebuilt from source on RHEL 9 (`glibc 2.34`)
+  - Fedora 38+, openSUSE Leap 15.6+ / Tumbleweed, and Linux NAS appliances
+    running `glibc >= 2.35` (standalone `--prefix` mode supports BusyBox
+    core userlands as long as `bash`, `nohup`, and `setsid` are present)
+  - Hosts with older `glibc` (for example Debian 11 or Ubuntu 20.04) must build
+    from source on an equal or older `glibc` baseline.
 - `systemd` for the default system installation, or Bash, `nohup`, and `setsid`
   for a directory-confined standalone installation.
 - Built-in HTTPS requires the OpenSSL 3 runtime libraries (`libssl.so.3` and
@@ -496,29 +510,41 @@ starts. Do not edit or copy that directory between unrelated managed roots.
 The managed-folder field is read-only after binding; use **Open folder** to
 open it. Configured file, directory, Glob, and extension filters are applied in
 both directions. The **Activity** tab splits into an upper **Work Queue** table
-with live byte/percent progress and **Retry now**, **Cancel**, and **Ignore**
-controls, and a lower event log; cancelled and ignored items stay suppressed
-across restarts until the local or remote file version changes.
+with live byte/percent progress and **Details...** (or double-click), **Retry
+now**, **Cancel**, and **Ignore** controls, and a lower event log; the item
+details dialog displays the full path, remote SHA-256, complete error text, and
+contextual resolution guidance, while cancelled and ignored items stay
+suppressed across restarts until the local or remote file version changes.
 
 Local file/directory creates and file modifications, remote file/directory
-creates, file-content updates, and guarded bidirectional deletions are
+creates, file-content updates, identity-preserving renames/moves, sibling
+conflict copies, and guarded bidirectional deletions are
 propagated when connected to a protocol-v2 server (`conditional_file_delete`
 and `trash_restore`). A remote file is removed locally only when its content
 still matches the last synchronized SHA-256 and the path remains in the current
 account's read scope; otherwise the client keeps it and reports a conflict or
-permission error. A remotely deleted synchronized directory is removed only
-while empty. Local deletions wait roughly 3 seconds to avoid false deletions
+permission error. A remotely deleted synchronized directory is removed bottom-up
+after moving server files to Web Trash (using sharded tombstones for offline
+convergence while preserving any unsynced local drafts). Local deletions wait
+roughly 3 seconds to avoid false deletions
 during safe-save replacements, verify the managed-root binding marker, pause
 for confirmation on large batches (> 1,000 files or > 20% of the synchronized
 baseline with at least 10 files), and move unchanged server files to Web Trash
 (`/web/trash`) via conditional `DELETE` (`If-Match`). Against an older
 protocol-v1 server without those capabilities, local deletions are not sent.
-Local rename/move pairing is not active yet.
+Local file and directory renames/moves pair by `(size, sha256)` via conditional
+`POST /api/v1/files/move`, keeping immutable file identities and version history
+intact without passing through Web Trash, while simultaneous file edits save a
+sibling `<stem> (conflict ...)<ext>` copy so neither revision is lost.
 
 After password login, the server issues a revocable device token. The client
 stores it as a generic credential owned by the current Windows user and writes
-only a random credential ID plus non-secret account/binding metadata to the
+only a random credential ID, a customizable `device_name`, plus non-secret
+account/binding metadata to the
 INI. Passwords, device tokens, and session tokens are not written to the INI.
+Users can rename their computer or remotely revoke lost/retired devices from
+**Settings -> Manage devices...** in the Windows client or `/web/devices` in the
+Web UI, and administrators can audit or revoke user devices under **Users**.
 A process running as the same Windows user can request the device token, so
 Windows account security remains part of the trust boundary.
 
@@ -609,9 +635,14 @@ curl --fail -H "Authorization: Bearer $session_token" \
 Open `$base/web/login` and use the same account credentials. Administrators can
 open `$base/web/admin/users` to manage users and grants.
 
-## Backup And Restore
+## Backup And Disaster Recovery
 
-Back up in one consistent snapshot:
+### Consistent Backup Procedure
+
+Back up the complete `library_path` (both live `files/` and hidden `.lazync/`
+metadata: `storage.json`, `users.json`, `index/`, `versions/`, `trash/`,
+`tombstones/`, `hashes/`, and `changes/`) together with the private server INI
+and TLS material in one consistent point-in-time snapshot:
 
 ```text
 /srv/lazync/default/files
@@ -620,16 +651,83 @@ Back up in one consistent snapshot:
 /etc/lazync/tls (when built-in TLS is used)
 ```
 
-For a normal file-copy backup:
+For a filesystem snapshot (ZFS, Btrfs, LVM) take an atomic snapshot of the
+volume holding `library_path` and copy `/etc/lazync` alongside it. For a plain
+file-copy (`rsync` / `tar`) backup without atomic volume snapshots, stop the
+service briefly so live files and `.lazync` metadata reflect the exact same
+point in time:
 
 ```bash
 sudo systemctl stop lazync-server
-# snapshot or copy the complete library and configuration
+sudo tar -C / -czf /backup/lazync-$(date -u +%Y%m%dT%H%M%SZ).tar.gz \
+  srv/lazync/default etc/lazync
 sudo systemctl start lazync-server
 ```
 
-Do not back up `files/` and `.lazync/` at unrelated times. See
-[STORAGE.md](docs/STORAGE.md) for the consistency boundary.
+Keep backup archives mode `0600` on encrypted or access-controlled storage
+because `lazync-server.ini` contains `admin_password`. Do not back up `files/`
+and `.lazync/` at unrelated times. See [STORAGE.md](docs/STORAGE.md) for the
+on-disk consistency boundary.
+
+### Disaster-Recovery Restore Runbook
+
+1. Install the Lazync server binary on the replacement host with `--no-start`
+   (for example `sudo ./install.sh --no-start` or `--mode standalone --no-start`).
+2. Ensure no `lazync_server` process is running against the target library.
+3. Restore `library_path` (`files/` and `.lazync/`, preserving `.lazync/storage.json`
+   so `instance_id` remains identical) and `/etc/lazync/lazync-server.ini` (plus
+   TLS certificates if used), restoring ownership (`lazync:lazync`) and private
+   permissions (`0600` on `lazync-server.ini` and TLS private keys, `0700` on
+   `library_path`).
+4. Validate configuration and storage metadata before starting:
+   ```bash
+   sudo -u lazync /opt/lazync/current/lazync_server \
+     --config /etc/lazync/lazync-server.ini --check-config
+   ```
+5. Start the service (`sudo systemctl start lazync-server` or `lazyncctl start`)
+   and verify `GET /api/v1/health` reports the expected `instance_id` and
+   `storage_schema_version: 2`.
+
+### Client Behavior After Point-In-Time Server Restore (RPO Rollback)
+
+- Because `.lazync/storage.json` and `.lazync/users.json` are preserved, bound
+  Windows clients recognize the restored server's `instance_id` and refresh
+  their existing device credentials automatically without re-entering passwords
+  or unlinking folders.
+- If a client had synchronized changes *after* the backup timestamp (so the
+  client's saved change cursor sequence is ahead of the restored server's
+  change journal), the server responds with `reset_required: true` and the
+  earlier cursor sequence. The client detects this backward cursor jump, resets
+  its forward-rolled baseline before full snapshot reconciliation, adopts
+  unchanged files in place by SHA-256 without re-transferring bytes, re-uploads
+  newer post-backup local files to the restored server instead of deleting them,
+  and saves post-backup diverged edits as sibling `<stem> (conflict ...)<ext>`
+  copies so neither post-backup client work nor restored backup versions are
+  lost.
+
+## Production Security Checklist
+
+Verify each item before exposing a deployment on a LAN or WAN:
+
+- [ ] Listener transport: Lazync binds to `127.0.0.1` behind an HTTPS reverse
+      proxy (`web_secure_cookie=1`, `trusted_proxies` restricted to the proxy IP)
+      or uses built-in HTTPS (`use_https=1`) with OpenSSL 3; `allow_insecure_http`
+      is `0`.
+- [ ] Router & firewall: Only the external TLS port is forwarded/opened; loopback
+      HTTP ports are never exposed directly.
+- [ ] File permissions: `lazync-server.ini` and TLS private keys are mode `0600`
+      owned by the service account; `library_path` is mode `0700` and written
+      exclusively by `lazync_server`.
+- [ ] Account hygiene: `admin_password` is a strong random secret, `password_iterations`
+      is `>= 600000` in production, regular users have least-privilege directory
+      grants rather than `*`, and retired/lost client computers are revoked via
+      `/web/devices` or `/web/admin/users`.
+- [ ] Proxy & resource limits: Reverse proxy enforces TLS 1.2+, HSTS (once HTTPS
+      is verified), `X-Forwarded-For` append, and request body/connection timeouts
+      aligned with `max_chunk_bytes` and `max_upload_bytes`.
+- [ ] Backups & recovery: Consistent backups include both `files/` and `.lazync/`
+      plus `lazync-server.ini`, backup archives are access-restricted, and
+      restore + `--check-config` has been rehearsed.
 
 ## Account And Password Administration
 

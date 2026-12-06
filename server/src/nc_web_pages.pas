@@ -21,11 +21,15 @@ function nc_render_history_page(lang : string; relative_path : string;
     versions : TStrings; const context : Tnc_auth_context) : string;
 function nc_render_trash_page(lang : string; const entries : Tnc_trash_entries;
     restored_path : string; const context : Tnc_auth_context) : string;
+function nc_render_devices_page(lang : string;
+    const devices : Tnc_auth_device_infos; notice_kind : string;
+    const context : Tnc_auth_context) : string;
 function nc_render_users_page(lang : string; const users : Tnc_auth_user_infos;
     const context : Tnc_auth_context;
     managed_admin_username : string) : string;
 function nc_render_user_edit_page(lang : string;
     const user_info : Tnc_auth_user_info;
+    const devices : Tnc_auth_device_infos; notice_kind : string;
     const context : Tnc_auth_context) : string;
 
 implementation
@@ -95,7 +99,7 @@ begin
         '.section{padding:28px 0;border-top:1px solid var(--line)}.section:first-child{border-top:0;padding-top:0}.notice{border-left:4px solid #1689c7;background:#eef8fd;padding:10px 13px;margin:0 0 18px}.error{border-left-color:var(--red);background:#fff1f0;color:#7a271a}' +
         '.badge{display:inline-block;border-radius:4px;padding:3px 7px;background:#e8f5ee;color:#12663f;font-size:12px;font-weight:700}.badge.off{background:#eef1f4;color:#66717d}.badge.admin{background:#eaf3fb;color:#155b8c}.badge.read{background:#f0f2f4;color:#4d5966}.badge.write{background:#e8f5ee;color:#12663f}' +
         '.login-main{min-height:calc(100vh - 72px);display:grid;place-items:center;padding:32px 18px}.login-panel{width:min(430px,100%);background:#fff;border:1px solid var(--line);border-radius:7px;padding:30px}.login-brand{display:flex;justify-content:center;margin-bottom:26px}.login-brand .brand-logo{width:210px;height:62px}.login-form{display:grid;gap:16px}' +
-        '.grant-row{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:12px;align-items:end;margin-bottom:10px}.user-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.user-actions form{margin:0}' +
+        '.grant-row{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:12px;align-items:end;margin-bottom:10px}.user-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.user-actions form{margin:0}.device-rename{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0}.device-rename input[type=text]{width:220px;max-width:100%;min-height:32px;padding:5px 8px;font-size:14px}.device-meta{font-size:12px;margin-top:4px}' +
         '@media(prefers-reduced-motion:reduce){.is-busy:before{animation-duration:1.4s}}' +
         '@media(max-width:760px){.bar{align-items:center;padding:10px 14px;gap:8px;flex-wrap:wrap}.bar>a{flex:0 0 auto}.brand-logo{width:132px;height:40px}.nav{width:auto;flex:0 0 100%;justify-content:flex-start;gap:12px}.nav-user{display:none}main{padding:24px 12px 44px}.page-head{align-items:flex-start;flex-direction:column}.form-grid,.file-tools{grid-template-columns:1fr}.tool-form{grid-template-columns:1fr}.tool-form .check{grid-column:auto}.span-2{grid-column:auto}.grant-row{grid-template-columns:1fr}.hide-mobile{display:none}th,td{padding:10px 8px}.login-panel{padding:24px 20px}}';
 end;
@@ -145,6 +149,7 @@ end;
 function nc_header(lang : string; const context : Tnc_auth_context;
     active_page : string) : string;
 var
+    devices_class : string;
     files_class : string;
     lang_base : string;
     trash_class : string;
@@ -152,6 +157,7 @@ var
 begin
     files_class := '';
     trash_class := '';
+    devices_class := '';
     users_class := '';
     lang_base := '/web/files';
 
@@ -163,6 +169,11 @@ begin
     begin
         trash_class := ' class="active"';
         lang_base := '/web/trash';
+    end
+    else if active_page = 'devices' then
+    begin
+        devices_class := ' class="active"';
+        lang_base := '/web/devices';
     end
     else if active_page = 'users' then
     begin
@@ -177,7 +188,9 @@ begin
         nc_web_text(lang, 'Files', '&#25991;&#20214;') + '</a>' +
         '<a' + trash_class + ' href="/web/trash?lang=' + HTTPEncode(lang) +
         '">' + nc_web_text(lang, 'Trash', '&#22238;&#25910;&#31449;') +
-        '</a>';
+        '</a>' +
+        '<a' + devices_class + ' href="/web/devices?lang=' + HTTPEncode(lang) +
+        '">' + nc_web_text(lang, 'Devices', '&#35774;&#22791;') + '</a>';
 
     if context.administrator then
     begin
@@ -603,6 +616,116 @@ begin
     result := nc_web_document('Lazync Trash', lang, body);
 end;
 
+function nc_format_unix_utc(value : Int64) : string;
+begin
+    if value > 0 then
+    begin
+        result := FormatDateTime('yyyy-mm-dd hh:nn',
+            UnixToDateTime(value, false)) + ' UTC';
+    end
+    else
+    begin
+        result := '-';
+    end;
+end;
+
+function nc_render_devices_page(lang : string;
+    const devices : Tnc_auth_device_infos; notice_kind : string;
+    const context : Tnc_auth_context) : string;
+var
+    body : string;
+    index : Integer;
+begin
+    body := nc_header(lang, context, 'devices') +
+        '<main><div class="page-head"><div><h1>' +
+        nc_web_text(lang, 'Devices',
+        '&#24050;&#25480;&#26435;&#35774;&#22791;') +
+        '</h1><p class="muted">' + nc_web_text(lang,
+        'View, rename, and remotely revoke persistent sync client credentials for your account.',
+        '&#26597;&#30475;&#12289;&#37325;&#21629;&#21517;&#24182;&#36828;&#31243;&#25764;&#38144;&#24403;&#21069;&#36134;&#21495;&#24050;&#30331;&#24405;&#30340;&#21516;&#27493;&#23458;&#25143;&#31471;&#35774;&#22791;&#20973;&#25454;&#12290;') +
+        '</p></div><a class="button" href="/web/files?lang=' +
+        HTTPEncode(lang) + '">' + nc_web_text(lang, 'Back to files',
+        '&#36820;&#22238;&#25991;&#20214;') + '</a></div>';
+
+    if notice_kind = 'saved' then
+    begin
+        body := body + '<p class="notice">' + nc_web_text(lang,
+            'Device name updated.',
+            '&#35774;&#22791;&#21517;&#31216;&#24050;&#26356;&#26032;&#12290;') +
+            '</p>';
+    end
+    else if notice_kind = 'revoked' then
+    begin
+        body := body + '<p class="notice">' + nc_web_text(lang,
+            'Device credential revoked.',
+            '&#35774;&#22791;&#20973;&#25454;&#24050;&#25764;&#38144;&#12290;') +
+            '</p>';
+    end;
+
+    body := body + '<div class="table-wrap"><table><thead><tr><th>' +
+        nc_web_text(lang, 'Device', '&#35774;&#22791;') +
+        '</th><th class="hide-mobile">' +
+        nc_web_text(lang, 'Authorized', '&#25480;&#26435;&#26102;&#38388;') +
+        '</th><th>' +
+        nc_web_text(lang, 'Last active', '&#26368;&#36817;&#27963;&#36291;') +
+        '</th><th>' +
+        nc_web_text(lang, 'Action', '&#25805;&#20316;') +
+        '</th></tr></thead><tbody>';
+
+    for index := 0 to Length(devices) - 1 do
+    begin
+        body := body + '<tr><td><form class="device-rename" data-busy-label="' +
+            nc_web_text(lang, 'Saving...', '&#20445;&#23384;&#20013;...') +
+            '" method="post" action="/web/devices/rename?lang=' +
+            HTTPEncode(lang) + '"><input type="hidden" name="csrf_token" value="' +
+            nc_html_escape(context.csrf_token) +
+            '"><input type="hidden" name="device_id" value="' +
+            nc_html_escape(devices[index].device_id) +
+            '"><input type="text" name="device_name" maxlength="128" required value="' +
+            nc_html_escape(devices[index].name) +
+            '" aria-label="' + nc_web_text(lang, 'Device name',
+            '&#35774;&#22791;&#21517;&#31216;') +
+            '"><button type="submit">' +
+            nc_web_text(lang, 'Save', '&#20445;&#23384;') +
+            '</button></form><div class="device-meta muted"><span class="path">' +
+            nc_html_escape(devices[index].device_id) + '</span>';
+
+        if devices[index].current_session then
+        begin
+            body := body + ' <span class="badge">' +
+                nc_web_text(lang, 'Current session',
+                '&#24403;&#21069;&#20250;&#35805;') + '</span>';
+        end;
+
+        body := body + '</div></td><td class="hide-mobile num">' +
+            nc_format_unix_utc(devices[index].created_unix) +
+            '</td><td class="num">' +
+            nc_format_unix_utc(devices[index].last_used_unix) +
+            '</td><td><div class="row-actions"><form data-busy-label="' +
+            nc_web_text(lang, 'Revoking...',
+            '&#27491;&#22312;&#25764;&#38144;...') +
+            '" method="post" action="/web/devices/revoke?lang=' +
+            HTTPEncode(lang) + '"><input type="hidden" name="csrf_token" value="' +
+            nc_html_escape(context.csrf_token) +
+            '"><input type="hidden" name="device_id" value="' +
+            nc_html_escape(devices[index].device_id) +
+            '"><button class="danger" type="submit">' +
+            nc_web_text(lang, 'Revoke', '&#25764;&#38144;') +
+            '</button></form></div></td></tr>';
+    end;
+
+    if Length(devices) = 0 then
+    begin
+        body := body + '<tr><td colspan="4" class="empty">' +
+            nc_web_text(lang, 'No authorized sync devices.',
+            '&#26242;&#26080;&#24050;&#25480;&#26435;&#30340;&#21516;&#27493;&#35774;&#22791;&#12290;') +
+            '</td></tr>';
+    end;
+
+    body := body + '</tbody></table></div></main>';
+    result := nc_web_document('Lazync Devices', lang, body);
+end;
+
 function nc_grants_summary(lang : string; const grants : Tnc_auth_grants) : string;
 var
     index : Integer;
@@ -658,6 +781,8 @@ begin
         nc_web_text(lang, 'User', '&#29992;&#25143;') + '</th><th>' +
         nc_web_text(lang, 'Status', '&#29366;&#24577;') + '</th><th class="hide-mobile">' +
         nc_web_text(lang, 'Directory access', '&#30446;&#24405;&#26435;&#38480;') +
+        '</th><th class="hide-mobile">' +
+        nc_web_text(lang, 'Devices', '&#35774;&#22791;&#25968;') +
         '</th><th>' + nc_web_text(lang, 'Actions', '&#25805;&#20316;') +
         '</th></tr></thead><tbody>';
 
@@ -708,12 +833,21 @@ begin
             body := body + nc_grants_summary(lang, users[index].grants);
         end;
 
-        body := body + '</td><td><div class="user-actions">';
+        body := body + '</td><td class="hide-mobile num">' +
+            IntToStr(users[index].device_count) +
+            '</td><td><div class="user-actions">';
 
         if is_managed then
         begin
             body := body + '<span class="muted">' + nc_web_text(lang,
                 'Managed by root', '&#30001; root &#31649;&#29702;') + '</span>';
+
+            if SameText(users[index].username, context.username) then
+            begin
+                body := body + '<a class="button" href="/web/devices?lang=' +
+                    HTTPEncode(lang) + '">' + nc_web_text(lang, 'My devices',
+                    '&#25105;&#30340;&#35774;&#22791;') + '</a>';
+            end;
         end
         else
         begin
@@ -777,6 +911,7 @@ end;
 
 function nc_render_user_edit_page(lang : string;
     const user_info : Tnc_auth_user_info;
+    const devices : Tnc_auth_device_infos; notice_kind : string;
     const context : Tnc_auth_context) : string;
 var
     body : string;
@@ -792,7 +927,17 @@ begin
         '</p></div><a class="button" href="/web/admin/users?lang=' +
         HTTPEncode(lang) + '">' + nc_web_text(lang, 'Back to users',
         '&#36820;&#22238;&#29992;&#25143;&#21015;&#34920;') +
-        '</a></div><form method="post" action="/web/admin/users/update?lang=' +
+        '</a></div>';
+
+    if notice_kind = 'revoked' then
+    begin
+        body := body + '<p class="notice">' + nc_web_text(lang,
+            'Device credential revoked.',
+            '&#35774;&#22791;&#20973;&#25454;&#24050;&#25764;&#38144;&#12290;') +
+            '</p>';
+    end;
+
+    body := body + '<form method="post" action="/web/admin/users/update?lang=' +
         HTTPEncode(lang) + '"><input type="hidden" name="username" value="' +
         nc_html_escape(user_info.username) +
         '"><input type="hidden" name="csrf_token" value="' +
@@ -875,7 +1020,56 @@ begin
         nc_web_text(lang, 'Save changes', '&#20445;&#23384;&#20462;&#25913;') +
         '</button><a class="button" href="/web/admin/users?lang=' +
         HTTPEncode(lang) + '">' + nc_web_text(lang, 'Cancel', '&#21462;&#28040;') +
-        '</a></div></section></form></main>';
+        '</a></div></section></form>' +
+        '<section class="section"><h2>' + nc_web_text(lang,
+        'Authorized devices', '&#24050;&#25480;&#26435;&#35774;&#22791;') +
+        '</h2><p class="muted">' + nc_web_text(lang,
+        'Remotely revoking a device immediately invalidates its saved credential and active sessions without deleting local files.',
+        '&#36828;&#31243;&#25764;&#38144;&#35774;&#22791;&#20250;&#31435;&#21363;&#20351;&#20854;&#35774;&#22791;&#20973;&#25454;&#19982;&#27963;&#36291;&#20250;&#35805;&#22833;&#25928;&#65292;&#20294;&#19981;&#20250;&#21024;&#38500;&#35774;&#22791;&#19978;&#30340;&#26412;&#22320;&#25991;&#20214;&#12290;') +
+        '</p><div class="table-wrap"><table><thead><tr><th>' +
+        nc_web_text(lang, 'Device', '&#35774;&#22791;') +
+        '</th><th class="hide-mobile">' +
+        nc_web_text(lang, 'Authorized', '&#25480;&#26435;&#26102;&#38388;') +
+        '</th><th>' +
+        nc_web_text(lang, 'Last active', '&#26368;&#36817;&#27963;&#36291;') +
+        '</th><th>' +
+        nc_web_text(lang, 'Action', '&#25805;&#20316;') +
+        '</th></tr></thead><tbody>';
+
+    for index := 0 to Length(devices) - 1 do
+    begin
+        body := body + '<tr><td><strong>' +
+            nc_html_escape(devices[index].name) +
+            '</strong><div class="device-meta muted"><span class="path">' +
+            nc_html_escape(devices[index].device_id) +
+            '</span></div></td><td class="hide-mobile num">' +
+            nc_format_unix_utc(devices[index].created_unix) +
+            '</td><td class="num">' +
+            nc_format_unix_utc(devices[index].last_used_unix) +
+            '</td><td><div class="row-actions"><form data-busy-label="' +
+            nc_web_text(lang, 'Revoking...',
+            '&#27491;&#22312;&#25764;&#38144;...') +
+            '" method="post" action="/web/admin/users/devices/revoke?lang=' +
+            HTTPEncode(lang) + '"><input type="hidden" name="csrf_token" value="' +
+            nc_html_escape(context.csrf_token) +
+            '"><input type="hidden" name="username" value="' +
+            nc_html_escape(user_info.username) +
+            '"><input type="hidden" name="device_id" value="' +
+            nc_html_escape(devices[index].device_id) +
+            '"><button class="danger" type="submit">' +
+            nc_web_text(lang, 'Revoke', '&#25764;&#38144;') +
+            '</button></form></div></td></tr>';
+    end;
+
+    if Length(devices) = 0 then
+    begin
+        body := body + '<tr><td colspan="4" class="empty">' +
+            nc_web_text(lang, 'No authorized sync devices.',
+            '&#26242;&#26080;&#24050;&#25480;&#26435;&#30340;&#21516;&#27493;&#35774;&#22791;&#12290;') +
+            '</td></tr>';
+    end;
+
+    body := body + '</tbody></table></div></section></main>';
     result := nc_web_document('Lazync User', lang, body);
 end;
 

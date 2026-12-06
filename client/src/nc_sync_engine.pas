@@ -234,6 +234,8 @@ type
             event_hash : string = '') : Boolean;
         procedure process_deferred_remote_changes(
             http_client : Tnc_http_client);
+        procedure reset_baseline_for_server_rollback;
+        procedure verify_saved_cursor_not_ahead(http_client : Tnc_http_client);
         procedure poll_remote_changes(http_client : Tnc_http_client);
         procedure ensure_server_capabilities(http_client : Tnc_http_client);
         function local_case_variant_exists(relative_path : string) : Boolean;
@@ -8351,6 +8353,109 @@ begin
     end;
 end;
 
+function nc_try_parse_change_cursor_sequence(const cursor_text : string;
+    out sequence : Int64) : Boolean;
+var
+    colon_pos : Integer;
+    index : Integer;
+begin
+    result := false;
+    sequence := 0;
+    colon_pos := Pos(':', cursor_text);
+
+    if (colon_pos <> 33) or (Length(cursor_text) < 34) then
+    begin
+        exit;
+    end;
+
+    for index := 1 to 32 do
+    begin
+        if not (cursor_text[index] in ['0'..'9', 'a'..'f', 'A'..'F']) then
+        begin
+            exit;
+        end;
+    end;
+
+    result := TryStrToInt64(Copy(cursor_text, 34, MaxInt), sequence) and
+        (sequence >= 0);
+end;
+
+function nc_cursor_rolled_back(const previous_cursor : string;
+    const next_cursor : string) : Boolean;
+var
+    next_seq : Int64;
+    prev_seq : Int64;
+begin
+    result := nc_try_parse_change_cursor_sequence(previous_cursor, prev_seq) and
+        nc_try_parse_change_cursor_sequence(next_cursor, next_seq) and
+        (prev_seq > next_seq);
+end;
+
+procedure Tnc_sync_engine.reset_baseline_for_server_rollback;
+var
+    index : Integer;
+begin
+    for index := f_missing_files.count - 1 downto 0 do
+    begin
+        clear_missing_local_file(f_missing_files.key_at(index));
+    end;
+
+    f_missing_directories.clear;
+    f_deferred_remote_changes.clear;
+    f_deferred_remote_dir_deletes.clear;
+    f_remote_move_targets.clear;
+    f_pending.clear;
+    f_failures.clear;
+    f_state.clear;
+    f_directory_state.clear;
+    rebuild_case_paths(nil, nil, nil);
+end;
+
+procedure Tnc_sync_engine.verify_saved_cursor_not_ahead(
+    http_client : Tnc_http_client);
+var
+    cursor : string;
+    data : TJSONData;
+    reset_required : Boolean;
+    response : Tnc_http_result;
+    response_content : RawByteString;
+begin
+    if f_remote_cursor = '' then
+    begin
+        exit;
+    end;
+
+    response := http_client.get_text(f_server_url +
+        '/api/v1/changes?limit=1&cursor=' +
+        EncodeURLElement(f_remote_cursor), 30000);
+
+    if not response.ok then
+    begin
+        raise Tnc_sync_http_error.create(response);
+    end;
+
+    response_content := response.body;
+    SetCodePage(response_content, CP_UTF8, false);
+    data := GetJSON(UTF8String(response_content));
+    try
+        if (data is TJSONObject) and TJSONObject(data).Get('ok', false) then
+        begin
+            cursor := TJSONObject(data).Get('cursor', '');
+            reset_required := TJSONObject(data).Get('reset_required', false);
+
+            if reset_required and (Length(cursor) <= 96) and
+                nc_cursor_rolled_back(f_remote_cursor, cursor) then
+            begin
+                reset_baseline_for_server_rollback;
+                f_remote_cursor := cursor;
+                save_state;
+            end;
+        end;
+    finally
+        data.Free;
+    end;
+end;
+
 { Runs a full reconciliation. A failed scan is retried after 2, 4, 8 ...
   seconds, at most five minutes apart, instead of on every loop pass. }
 procedure Tnc_sync_engine.run_scheduled_scan(http_client : Tnc_http_client);
@@ -8366,6 +8471,11 @@ begin
     end;
 
     try
+        if (f_last_full_scan = 0) and (f_remote_cursor <> '') then
+        begin
+            verify_saved_cursor_not_ahead(http_client);
+        end;
+
         run_scan(http_client);
         f_last_full_scan := GetTickCount64;
         f_scan_failures := 0;
@@ -8457,6 +8567,12 @@ begin
                   since the last snapshot are not in the log, so a snapshot
                   always follows, rate-limited by the main loop. An
                   unhealthy journal answers every poll this way. }
+                if nc_cursor_rolled_back(previous_cursor, cursor) then
+                begin
+                    reset_baseline_for_server_rollback;
+                    f_last_full_scan := 0;
+                end;
+
                 f_remote_move_targets.clear;
                 f_remote_cursor := cursor;
                 f_reset_scan_pending := true;

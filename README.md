@@ -58,7 +58,8 @@ storage and synchronization service.
 - Bilingual Web file manager with upload, download, folder creation, conditional
   file and opt-in recursive folder deletion to Web Trash, sharded deletion
   tombstones (`tombstone_retention_days`, `/api/v1/tombstones`),
-  identity-preserving trash restore, version history, version restore, and
+  identity-preserving trash restore, version history, version restore,
+  authorized-device inventory and remote revocation (`/web/devices`), and
   administrator-managed users.
 - Built-in HTTPS or deployment behind a TLS reverse proxy.
 
@@ -75,8 +76,9 @@ storage and synchronization service.
   Keep-Alive TLS connections, SHA-256 verification, ETag concurrency protection,
   and atomic installation of downloaded files.
 - Split **Activity** view pairing a live **Work Queue** (byte/percent progress
-  plus **Retry now**, **Cancel**, and **Ignore** controls that persist across
-  restarts until a file version changes) with an event log.
+  plus a per-item **Details...** diagnostic inspector and **Retry now**,
+  **Cancel**, and **Ignore** controls that persist across restarts until a file
+  version changes) with an event log.
 - Guarded local and remote deletion propagation: local deletions wait ~3 seconds
   for safe-save replacements, verify the managed-root binding marker, pause for
   confirmation on large batches (> 1,000 files or > 20% of baseline), move
@@ -90,8 +92,9 @@ storage and synchronization service.
   filters.
 - Optional Explorer status overlays (bounded to 131,072 entries, prioritizing
   errors and active transfers) and a Lazync icon on the managed root.
-- Device tokens stored in Windows Credential Manager; passwords and tokens are
-  not written to the client INI file.
+- Device tokens stored in Windows Credential Manager with customizable device
+  naming and a native **Manage devices...** dialog for remote per-device
+  revocation; passwords and tokens are not written to the client INI file.
 - Automatic use of Windows trusted roots. Untrusted private certificates require
   explicit SHA-256 fingerprint review and are pinned to the account binding.
 
@@ -189,7 +192,6 @@ Read [SECURITY.md](SECURITY.md) before an Internet-facing deployment.
 
 The following are not implemented yet:
 
-- device-session inventory and selective remote per-device revocation UI;
 - multiple active accounts or managed folders in the desktop UI;
 - binary delta transfer and automatic updates.
 

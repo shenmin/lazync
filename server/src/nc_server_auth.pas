@@ -26,6 +26,7 @@ type
         authenticated : Boolean;
         account_id : string;
         username : string;
+        device_id : string;
         administrator : Boolean;
         csrf_token : string;
         expires_unix : Int64;
@@ -37,10 +38,21 @@ type
         username : string;
         administrator : Boolean;
         enabled : Boolean;
+        device_count : Integer;
         grants : Tnc_auth_grants;
     end;
 
     Tnc_auth_user_infos = array of Tnc_auth_user_info;
+
+    Tnc_auth_device_info = record
+        device_id : string;
+        name : string;
+        created_unix : Int64;
+        last_used_unix : Int64;
+        current_session : Boolean;
+    end;
+
+    Tnc_auth_device_infos = array of Tnc_auth_device_info;
 
     Tnc_login_status = (
         nc_login_success,
@@ -103,6 +115,13 @@ type
             out context : Tnc_auth_context) : Tnc_login_status;
         function revoke_device(device_id : string; device_token : string;
             remote_address : string) : Tnc_login_status;
+        function list_devices(const context : Tnc_auth_context;
+            target_username : string = '') : Tnc_auth_device_infos;
+        procedure rename_device(const context : Tnc_auth_context;
+            target_username : string; device_id : string;
+            device_name : string);
+        function revoke_device_by_id(const context : Tnc_auth_context;
+            target_username : string; device_id : string) : Boolean;
         function list_users : Tnc_auth_user_infos;
         function get_user(username : string; out user_info : Tnc_auth_user_info) : Boolean;
         procedure create_user(username : string; password : string;
@@ -122,6 +141,7 @@ function nc_password_hash(password : string; iterations : Integer) : string;
 function nc_password_verify(password : string; encoded_hash : string) : Boolean;
 function nc_auth_username_valid(username : string) : Boolean;
 function nc_auth_password_valid(password : string) : Boolean;
+function nc_auth_device_name_valid(device_name : string) : Boolean;
 function nc_auth_path_allowed(const context : Tnc_auth_context;
     relative_path : string; require_write : Boolean) : Boolean;
 function nc_auth_path_visible(const context : Tnc_auth_context;
@@ -301,6 +321,7 @@ begin
     context.authenticated := false;
     context.account_id := '';
     context.username := '';
+    context.device_id := '';
     context.administrator := false;
     context.csrf_token := '';
     context.expires_unix := 0;
@@ -308,6 +329,32 @@ begin
 end;
 
 function nc_utf8_character_count(value : string) : Integer; forward;
+
+function nc_auth_device_name_valid(device_name : string) : Boolean;
+var
+    character_count : Integer;
+    index : Integer;
+begin
+    device_name := Trim(device_name);
+    character_count := nc_utf8_character_count(device_name);
+    result := (character_count >= 1) and
+        (Length(device_name) <= nc_max_device_name_bytes);
+
+    if not result then
+    begin
+        exit;
+    end;
+
+    for index := 1 to Length(device_name) do
+    begin
+        if (Byte(device_name[index]) < 32) or
+            (Byte(device_name[index]) = 127) then
+        begin
+            result := false;
+            exit;
+        end;
+    end;
+end;
 
 function nc_normalize_device_name(device_name : string) : string;
 begin
@@ -318,11 +365,11 @@ begin
         result := 'Lazync client';
     end;
 
-    if (Length(result) > nc_max_device_name_bytes) or
-        (nc_utf8_character_count(result) < 1) then
+    if not nc_auth_device_name_valid(result) then
     begin
         nc_raise_error(nc_error_bad_request,
-            'Device name must contain valid UTF-8 and at most 128 bytes.', 400);
+            'Device name must contain valid UTF-8 without control characters and at most 128 bytes.',
+            400);
     end;
 end;
 
@@ -992,6 +1039,7 @@ begin
     result.authenticated := true;
     result.account_id := user.account_id;
     result.username := user.username;
+    result.device_id := session.device_id;
     result.administrator := user.administrator;
     result.csrf_token := session.csrf_token;
     result.expires_unix := session.expires_unix;
@@ -1939,6 +1987,263 @@ begin
     end;
 end;
 
+function Tnc_auth_manager.list_devices(const context : Tnc_auth_context;
+    target_username : string) : Tnc_auth_device_infos;
+var
+    device : Tnc_auth_device;
+    index : Integer;
+    other_index : Integer;
+    resolved_username : string;
+    swap : Tnc_auth_device_info;
+    user : Tnc_auth_user;
+begin
+    result := nil;
+
+    if not context.authenticated then
+    begin
+        nc_raise_error(nc_error_unauthorized, 'Authentication is required.',
+            401);
+    end;
+
+    resolved_username := Trim(target_username);
+
+    if resolved_username = '' then
+    begin
+        resolved_username := context.username;
+    end;
+
+    if (not SameText(resolved_username, context.username)) and
+        (not context.administrator) then
+    begin
+        nc_raise_error(nc_error_forbidden,
+            'Administrator access is required.', 403);
+    end;
+
+    TCriticalSection(f_lock).Acquire;
+    try
+        user := Tnc_auth_user(find_user_unlocked(resolved_username));
+
+        if not Assigned(user) then
+        begin
+            nc_raise_error(nc_error_not_found, 'User not found.', 404);
+        end;
+
+        SetLength(result, user.devices.Count);
+
+        for index := 0 to user.devices.Count - 1 do
+        begin
+            device := Tnc_auth_device(user.devices[index]);
+            result[index].device_id := device.device_id;
+            result[index].name := device.name;
+            result[index].created_unix := device.created_unix;
+            result[index].last_used_unix := device.last_used_unix;
+            result[index].current_session :=
+                SameText(user.username, context.username) and
+                (context.device_id <> '') and
+                (device.device_id = context.device_id);
+        end;
+    finally
+        TCriticalSection(f_lock).Release;
+    end;
+
+    for index := 0 to Length(result) - 2 do
+    begin
+        for other_index := index + 1 to Length(result) - 1 do
+        begin
+            if ((not result[index].current_session) and
+                result[other_index].current_session) or
+                ((result[index].current_session =
+                result[other_index].current_session) and
+                ((result[index].last_used_unix <
+                result[other_index].last_used_unix) or
+                ((result[index].last_used_unix =
+                result[other_index].last_used_unix) and
+                (result[index].created_unix <
+                result[other_index].created_unix)) or
+                ((result[index].last_used_unix =
+                result[other_index].last_used_unix) and
+                (result[index].created_unix =
+                result[other_index].created_unix) and
+                (CompareStr(result[index].device_id,
+                result[other_index].device_id) > 0)))) then
+            begin
+                swap := result[index];
+                result[index] := result[other_index];
+                result[other_index] := swap;
+            end;
+        end;
+    end;
+end;
+
+procedure Tnc_auth_manager.rename_device(const context : Tnc_auth_context;
+    target_username : string; device_id : string; device_name : string);
+var
+    device : Tnc_auth_device;
+    index : Integer;
+    old_name : string;
+    resolved_username : string;
+    user : Tnc_auth_user;
+begin
+    if not context.authenticated then
+    begin
+        nc_raise_error(nc_error_unauthorized, 'Authentication is required.',
+            401);
+    end;
+
+    device_id := LowerCase(Trim(device_id));
+
+    if not nc_auth_identifier_valid(device_id) then
+    begin
+        nc_raise_error(nc_error_bad_request, 'Invalid device identifier.',
+            400);
+    end;
+
+    device_name := Trim(device_name);
+
+    if not nc_auth_device_name_valid(device_name) then
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'Device name must contain between 1 and 128 bytes of valid UTF-8 without control characters.',
+            400);
+    end;
+
+    resolved_username := Trim(target_username);
+
+    if resolved_username = '' then
+    begin
+        resolved_username := context.username;
+    end;
+
+    if (not SameText(resolved_username, context.username)) and
+        (not context.administrator) then
+    begin
+        nc_raise_error(nc_error_forbidden,
+            'Administrator access is required.', 403);
+    end;
+
+    TCriticalSection(f_lock).Acquire;
+    try
+        user := Tnc_auth_user(find_user_unlocked(resolved_username));
+
+        if not Assigned(user) then
+        begin
+            nc_raise_error(nc_error_not_found, 'User not found.', 404);
+        end;
+
+        device := nil;
+
+        for index := 0 to user.devices.Count - 1 do
+        begin
+            if Tnc_auth_device(user.devices[index]).device_id = device_id then
+            begin
+                device := Tnc_auth_device(user.devices[index]);
+                break;
+            end;
+        end;
+
+        if not Assigned(device) then
+        begin
+            nc_raise_error(nc_error_not_found,
+                'Device credential not found.', 404);
+        end;
+
+        if device.name = device_name then
+        begin
+            exit;
+        end;
+
+        old_name := device.name;
+        device.name := device_name;
+        try
+            save_users_unlocked;
+        except
+            device.name := old_name;
+            raise;
+        end;
+    finally
+        TCriticalSection(f_lock).Release;
+    end;
+end;
+
+function Tnc_auth_manager.revoke_device_by_id(const context : Tnc_auth_context;
+    target_username : string; device_id : string) : Boolean;
+var
+    device : Tnc_auth_device;
+    index : Integer;
+    resolved_username : string;
+    user : Tnc_auth_user;
+begin
+    result := false;
+
+    if not context.authenticated then
+    begin
+        nc_raise_error(nc_error_unauthorized, 'Authentication is required.',
+            401);
+    end;
+
+    device_id := LowerCase(Trim(device_id));
+
+    if not nc_auth_identifier_valid(device_id) then
+    begin
+        nc_raise_error(nc_error_bad_request, 'Invalid device identifier.',
+            400);
+    end;
+
+    resolved_username := Trim(target_username);
+
+    if resolved_username = '' then
+    begin
+        resolved_username := context.username;
+    end;
+
+    if (not SameText(resolved_username, context.username)) and
+        (not context.administrator) then
+    begin
+        nc_raise_error(nc_error_forbidden,
+            'Administrator access is required.', 403);
+    end;
+
+    TCriticalSection(f_lock).Acquire;
+    try
+        user := Tnc_auth_user(find_user_unlocked(resolved_username));
+
+        if not Assigned(user) then
+        begin
+            nc_raise_error(nc_error_not_found, 'User not found.', 404);
+        end;
+
+        device := nil;
+
+        for index := 0 to user.devices.Count - 1 do
+        begin
+            if Tnc_auth_device(user.devices[index]).device_id = device_id then
+            begin
+                device := Tnc_auth_device(user.devices[index]);
+                break;
+            end;
+        end;
+
+        if not Assigned(device) then
+        begin
+            exit;
+        end;
+
+        user.devices.Extract(device);
+        try
+            save_users_unlocked;
+        except
+            user.devices.Add(device);
+            raise;
+        end;
+
+        invalidate_device_sessions_unlocked(device_id);
+        device.Free;
+        result := true;
+    finally
+        TCriticalSection(f_lock).Release;
+    end;
+end;
+
 function Tnc_auth_manager.list_users : Tnc_auth_user_infos;
 var
     index : Integer;
@@ -1958,6 +2263,7 @@ begin
             result[index].username := user.username;
             result[index].administrator := user.administrator;
             result[index].enabled := user.enabled;
+            result[index].device_count := user.devices.Count;
             result[index].grants := nc_copy_grants(user.grants);
         end;
     finally
@@ -1988,6 +2294,7 @@ begin
     user_info.username := '';
     user_info.administrator := false;
     user_info.enabled := false;
+    user_info.device_count := 0;
     user_info.grants := nil;
     TCriticalSection(f_lock).Acquire;
     try
@@ -2000,6 +2307,7 @@ begin
             user_info.username := user.username;
             user_info.administrator := user.administrator;
             user_info.enabled := user.enabled;
+            user_info.device_count := user.devices.Count;
             user_info.grants := nc_copy_grants(user.grants);
         end;
     finally
