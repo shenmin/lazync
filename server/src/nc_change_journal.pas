@@ -667,8 +667,23 @@ procedure Tnc_change_journal.library_changed(
     source_path : string; file_size : Int64; content_hash : string;
     file_id : string);
 begin
-    record_change(kind, relative_path, source_path, file_size, content_hash,
-        file_id);
+    f_lock.Acquire;
+    try
+        try
+            if (kind = nc_library_file_upsert) and (source_path <> '') then
+            begin
+                record_change_unlocked(nc_library_file_delete, source_path, '',
+                    file_size, content_hash, file_id);
+            end;
+
+            record_change_unlocked(kind, relative_path, source_path,
+                file_size, content_hash, file_id);
+        except
+            mark_unhealthy_unlocked;
+        end;
+    finally
+        f_lock.Release;
+    end;
 end;
 
 function Tnc_change_journal.parse_cursor_unlocked(cursor : string;
@@ -743,6 +758,7 @@ var
     cursor_sequence : Int64;
     event_count : Integer;
     index : Integer;
+    next_event : Tnc_change_event;
     start_index : Int64;
 begin
     SetLength(events, 0);
@@ -798,6 +814,21 @@ begin
         for index := 0 to event_count - 1 do
         begin
             events[index] := event_at_unlocked(start_index + index);
+        end;
+
+        if (event_count > 1) and
+            (start_index + event_count < f_offset_count) and
+            (events[event_count - 1].kind = nc_library_file_delete) then
+        begin
+            next_event := event_at_unlocked(start_index + event_count);
+
+            if (next_event.kind = nc_library_file_upsert) and
+                (next_event.source_path =
+                events[event_count - 1].relative_path) then
+            begin
+                Dec(event_count);
+                SetLength(events, event_count);
+            end;
         end;
 
         if event_count > 0 then

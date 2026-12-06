@@ -425,14 +425,17 @@ begin
 
             if entries[index].is_directory then
             begin
-                body := body + 'directory';
+                body := body + 'directory"><label class="check"><input type="checkbox" name="recursive" value="1"> ' +
+                    nc_web_text(lang, 'Include contents',
+                    '&#21547;&#23376;&#39033;&#31227;&#20837;&#22238;&#25910;&#31449;') +
+                    '</label>';
             end
             else
             begin
-                body := body + 'file';
+                body := body + 'file">';
             end;
 
-            body := body + '"><button class="danger" type="submit" title="' +
+            body := body + '<button class="danger" type="submit" title="' +
                 nc_web_text(lang, 'Delete', '&#21024;&#38500;') + '">' +
                 nc_web_text(lang, 'Delete', '&#21024;&#38500;') +
                 '</button></form>';

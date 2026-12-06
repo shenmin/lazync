@@ -32,10 +32,11 @@ library, preserves version history, and synchronizes a bound Windows folder in
 the background. It is intended for operators who want to control both their
 storage and synchronization service.
 
-> **Project status: alpha.** The current release provides bidirectional file and
-> folder create/update/delete synchronization with Web Trash recovery. Review
-> the [known limitations](#known-limitations) before using Lazync as the only
-> copy of important data.
+> **Project status: alpha.** The current release provides multi-device
+> bidirectional file and folder synchronization (including identity-preserving
+> moves, sibling conflict copies, tombstone-backed offline reconciliation, and
+> Web Trash recovery). Review the [known limitations](#known-limitations) before
+> using Lazync as the only copy of important data.
 
 ## Highlights
 
@@ -55,8 +56,10 @@ storage and synchronization service.
 - User accounts, revocable device credentials, expiring sessions, login rate
   limiting, and per-directory read-only or read/write grants.
 - Bilingual Web file manager with upload, download, folder creation, conditional
-  deletion to Web Trash, identity-preserving trash restore, version history,
-  version restore, and administrator-managed users.
+  file and opt-in recursive folder deletion to Web Trash, sharded deletion
+  tombstones (`tombstone_retention_days`, `/api/v1/tombstones`),
+  identity-preserving trash restore, version history, version restore, and
+  administrator-managed users.
 - Built-in HTTPS or deployment behind a TLS reverse proxy.
 
 ### Windows Client
@@ -79,6 +82,10 @@ storage and synchronization service.
   confirmation on large batches (> 1,000 files or > 20% of baseline), move
   unchanged server files to Web Trash via conditional `If-Match` `DELETE`, and
   re-download newer server revisions on `412`.
+- Identity-preserving file and directory rename/move pairing by `(size, sha256)`
+  via conditional `/api/v1/files/move` (with local staging on peer clients so
+  remote moves avoid re-downloading bytes), plus non-destructive sibling
+  conflict copies (`<stem> (conflict ...)<ext>`) on simultaneous edits.
 - Empty-directory synchronization and file, directory, glob, and extension
   filters.
 - Optional Explorer status overlays (bounded to 131,072 entries, prioritizing
@@ -182,13 +189,11 @@ Read [SECURITY.md](SECURITY.md) before an Internet-facing deployment.
 
 The following are not implemented yet:
 
-- pairing of local file/folder rename and move operations;
-- automatic conflict-copy creation and complete offline multi-device conflict
-  resolution;
+- device-session inventory and selective remote per-device revocation UI;
 - multiple active accounts or managed folders in the desktop UI;
 - binary delta transfer and automatic updates.
 
-Current deletion and rename behavior:
+Deletion, rename, and conflict behavior:
 
 - Against a protocol-v2 server (`conditional_file_delete` and `trash_restore`),
   local file and folder deletions propagate to the server after safety
@@ -196,11 +201,13 @@ Current deletion and rename behavior:
   they can be restored with their historical versions intact. Against an older
   protocol-v1 server without those capabilities, local deletions are not sent
   and missing items are re-downloaded instead.
-- Local rename/move pairing is not implemented yet: renaming or moving a file
-  locally uploads the new name as a new file and moves the old name to Web Trash
-  (or re-downloads the old name against a protocol-v1 server, leaving both
-  copies). Use the Web file manager when moving or renaming if you want the live
-  path to retain its existing identity directly.
+- Against a server advertising `conditional_file_move`, local file and folder
+  renames/moves pair by `(size, sha256)` via conditional `/api/v1/files/move`,
+  retaining immutable file identities and historical versions without passing
+  through Web Trash.
+- Simultaneous file edits or add/add collisions keep both versions by saving the
+  local file as `<stem> (conflict ...)<ext>` alongside the downloaded server
+  revision and uploading the conflict copy when writable.
 - Case-only local renames keep synchronizing to the existing server path
   spelling without propagating a rename or deletion.
 

@@ -27,7 +27,7 @@ Use HTTPS for every non-loopback connection. A reverse proxy may terminate TLS
 only when the backend server listens on loopback. API responses include
 `X-Request-ID`; include this value when reporting a server error.
 
-The server supports HTTP/1.1 persistent connections (`Keep-Alive`, up to 128
+The server supports HTTP/1.1 persistent connections (`Keep-Alive`, up to 1,000
 requests per connection with a 15-second idle timeout) across API and Web
 routes unless the client sends `Connection: close` or a request framing/body
 error requires closing the socket. Sync clients reuse pooled TCP/TLS
@@ -78,10 +78,13 @@ No authentication is required. Example response:
   "instance_id": "0123456789abcdef0123456789abcdef",
   "capabilities": [
     "conditional_file_delete",
+    "conditional_file_move",
     "empty_directory_delete",
+    "recursive_directory_delete",
     "change_file_metadata",
     "file_list_write_roots",
     "trash_restore",
+    "tombstones",
     "upload_maintenance"
   ]
 }
@@ -123,10 +126,13 @@ Successful response:
   "protocol_version": 2,
   "capabilities": [
     "conditional_file_delete",
+    "conditional_file_move",
     "empty_directory_delete",
+    "recursive_directory_delete",
     "change_file_metadata",
     "file_list_write_roots",
     "trash_restore",
+    "tombstones",
     "upload_maintenance"
   ]
 }
@@ -172,10 +178,13 @@ Validates and refreshes the idle session and returns its account context:
   "expires_unix": 1785600000,
   "capabilities": [
     "conditional_file_delete",
+    "conditional_file_move",
     "empty_directory_delete",
+    "recursive_directory_delete",
     "change_file_metadata",
     "file_list_write_roots",
     "trash_restore",
+    "tombstones",
     "upload_maintenance"
   ]
 }
@@ -477,8 +486,11 @@ echoes or schedule downloads without an extra metadata request (legacy journal
 records written before an upgrade omit those three fields, and clients fall back
 to `GET /api/v1/files/metadata`). A file move is represented by a delete for the
 old path followed by an upsert for the new path, both carrying the same
-`file_id`. Events outside the account's visible read scope are omitted, while
-the returned cursor still advances past them.
+`file_id`; when the caller also has read access to the old path, the upsert
+includes `"source_path"` so peer clients can stage their verified local copy at
+the new destination without re-downloading file bytes. Events outside the
+account's visible read scope are omitted, while the returned cursor still
+advances past them.
 
 An absent, malformed, foreign, future, or expired cursor returns HTTP `200`
 with `reset_required: true`, an empty change list, and the current cursor. The
@@ -518,17 +530,24 @@ A file or unsupported filesystem entry at the same path returns `409`.
 }
 ```
 
-## Delete Empty Directory
+## Delete Directory
 
 ```http
-DELETE /api/v1/directories?path=Documents%2FEmpty%20folder
+DELETE /api/v1/directories?path=Documents%2FEmpty%20folder&recursive=0
 Authorization: Bearer SESSION_TOKEN
 ```
 
-The caller needs write access to `path` and the directory must be empty.
-Deleting the library root is rejected with `400`. A missing directory returns
-`404`; a non-empty directory or a file at the same path returns `409`. Success
-returns HTTP `200`:
+By default (`recursive` omitted, `0`, or `false`), the caller needs write access
+to `path` and the directory must be empty; a non-empty directory returns `409`.
+Deleting the library root is rejected with `400`, and a missing directory
+returns `404`.
+
+When `recursive=1` (or `true`, `recursive_directory_delete` capability) is
+passed explicitly, the server first verifies write access across `path` and
+every descendant directory and file (`403` aborts before any item is modified),
+moves every live file into Web Trash (preserving immutable identities and
+version history), removes all directories bottom-up, records tombstones, and
+returns `deleted_files` and `deleted_directories` counts alongside `"deleted": true`:
 
 ```json
 {
@@ -538,9 +557,48 @@ returns HTTP `200`:
 }
 ```
 
-Deleting an empty directory appends a directory-delete event to the change
-journal. The Windows client removes a remotely deleted directory only if it was
-synchronized and is still empty.
+Deleting directories appends directory-delete events (and file-delete events for
+recursive deletes) to the change journal. The Windows client removes a remotely
+deleted directory only after synchronized child items are gone and the local
+directory is empty, preserving any unsynced offline files inside it.
+
+## List Tombstones
+
+```http
+GET /api/v1/tombstones?after=&limit=500&since_unix=0
+Authorization: Bearer SESSION_TOKEN
+```
+
+Returns keyset-paginated file and directory deletion tombstones retained within
+the configured `tombstone_retention_days` window (`30` days by default,
+`tombstones` capability), filtered to the caller's readable directory grants
+before slicing:
+
+```json
+{
+  "ok": true,
+  "after": "",
+  "next_after": "Documents/old.txt",
+  "has_more": false,
+  "limit": 500,
+  "purged_before_unix": 1783008000,
+  "tombstones": [
+    {
+      "path": "Documents/old.txt",
+      "entry_type": "file",
+      "deleted_unix": 1785600000,
+      "size": 125,
+      "sha256": "LOWERCASE_SHA256",
+      "file_id": "0123456789abcdef0123456789abcdef",
+      "moved_to": "Documents/new.txt"
+    }
+  ]
+}
+```
+
+`moved_to` is included on move tombstones only when the caller also has read
+access to the destination path. Paths that become live again clear their own
+tombstone and any ancestor directory tombstones.
 
 ## Get File Metadata
 
@@ -748,13 +806,22 @@ committed.
 ```http
 POST /api/v1/files/move
 Authorization: Bearer SESSION_TOKEN
+If-Match: "EXPECTED_SOURCE_SHA256"
 Content-Type: application/x-www-form-urlencoded
 
 source_path=Documents%2Fold.txt&target_path=Documents%2Fnew.txt
 ```
 
-The two parameters may also be passed in the query string. The target must be
-absent. A move preserves the immutable file identity and all version history.
+The parameters (`source_path`, `target_path`, and optional
+`expected_source_hash` when `If-Match` is not used) may also be passed in the
+query string. The caller needs write access to both paths and the target must be
+absent (`409` if occupied). When `If-Match` (or `expected_source_hash`) is
+supplied (`conditional_file_move` capability), a mismatched live source SHA-256
+returns `412` without moving the file; repeating a concrete `If-Match` move
+after a lost response succeeds idempotently with `200` if the source tombstone
+and live target still match the moved `(target_path, sha256, file_id)`. A move
+preserves the immutable file identity and all version history and returns
+`size`, `sha256`, and `file_id`.
 
 ## Delete File
 
@@ -838,7 +905,8 @@ optional `overwrite=1`. Existing files are rejected unless overwrite is
 explicit; replacement creates a historical version. Directory creation uses
 `name` and `directory`. Deletion uses `path`, `directory`, and
 `kind=file|directory`; files follow the normal version/trash path and a
-directory must be empty.
+directory must be empty unless `recursive=1` is explicitly checked to move all
+contained files to Web Trash and delete the subtree.
 
 The trash page (`/web/trash`) lists deleted files within the signed-in
 account's readable directory grants in reverse chronological order. Accounts
@@ -873,7 +941,9 @@ already exists at the original path, restore returns `409`.
   client periodically reconciles full scoped lists to cover permission changes,
   expired cursors, watcher overflow, and offline edits. Local file and empty
   directory deletions propagate conditionally when the server advertises the
-  protocol-v2 deletion and trash-restore capabilities; local rename/move
-  pairing is not implemented yet, and remote deletions are applied only when
-  the local item still matches synchronized state.
+  protocol-v2 deletion and trash-restore capabilities; local renames and folder
+  moves pair by `(size, sha256)` via conditional `/api/v1/files/move` when
+  `conditional_file_move` is advertised; simultaneous file edits preserve both
+  revisions using a sibling conflict copy; and remote deletions are applied only
+  when the local item still matches synchronized state.
 - The server is intended to be the exclusive writer of its managed library.

@@ -35,6 +35,9 @@ library_path/
         <s2>/
           <trash-id>.data
           <trash-id>.meta
+    tombstones/
+      state.json
+      <2-hex-shard>.tmb
     changes/
       epoch
       journal.bin
@@ -56,8 +59,9 @@ the version/commit that created or migrated it. In Schema `2`, `index/`,
 `versions/`, and `trash/` are sharded across two lowercase hexadecimal levels
 (`aa/bb/...`, 65,536 leaf buckets; for `trash/`, `<s1>/<s2>` are derived from
 the random suffix of `<timestamp>-<32-hex>` so deletions in the same second
-still fan out evenly), while `.lazync/hashes/<2-hex-shard>.idx` stores 256
-persistent SHA-256 cache shards. When opening a Schema `1` library, the server
+still fan out evenly), `.lazync/hashes/<2-hex-shard>.idx` stores 256
+persistent SHA-256 cache shards, and `.lazync/tombstones/<2-hex-shard>.tmb`
+stores 256 persistent path-deletion tombstone shards alongside `state.json`. When opening a Schema `1` library, the server
 acquires `library.lock`, recovers any pending `.txn` move/delete journals
 against the flat layout, idempotently relocates flat `index/`, `versions/`, and
 `trash/` entries into their two-level shards, and atomically stamps
@@ -111,9 +115,10 @@ directory mutations append path-level events to the persistent change journal.
 A remotely deleted empty directory can therefore be removed safely by a client
 without inferring deletion from an incomplete listing, and a client connected to
 a protocol-v2 server can delete synchronized files into `trash/` (preserving
-immutable identity for `/web/trash` restore) and remove emptied directories
-bottom-up. Local rename/move pairing is still not implemented by the Windows
-client.
+immutable identity for `/web/trash` restore), remove emptied directories
+bottom-up, pair local file and folder renames/moves through conditional
+`/api/v1/files/move` without passing through `trash/`, and preserve simultaneous
+edits as sibling conflict copies.
 
 ## File Identity Index
 
@@ -236,6 +241,22 @@ server capability. Restoring a trashed item moves the `.data` file back to its
 original relative path and restores the saved immutable file ID mapping so all
 historical versions remain attached. Backups must include trash if deleted-file
 recovery is required.
+
+## Tombstones
+
+File moves, file deletions to trash, empty-directory deletions, and explicit
+recursive directory deletions record path-level tombstones across 256 shards in
+`.lazync/tombstones/<2-hex>.tmb` (`LAZYNC-TOMBSTONE-1`). Creating, restoring,
+or moving a live item clears any tombstone at that path as well as any ancestor
+directory tombstones.
+
+Tombstones are retained for configured `tombstone_retention_days` (`30` days by
+default, `1..3650`) and swept at startup and hourly while updating
+`purged_before_unix` in `.lazync/tombstones/state.json`. Sweeping expired
+tombstones never removes items from `.lazync/trash`. Offline clients use
+`/api/v1/tombstones` (falling back to per-path `404` checks if offline longer
+than the tombstone retention window) to reconcile deleted directory trees
+without deleting unsynced local drafts.
 
 ## Locking And Concurrency
 

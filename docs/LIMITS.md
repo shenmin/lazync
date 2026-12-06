@@ -29,6 +29,7 @@ warning rather than as a rejection threshold.
 | Directories per binding | 500,000 | Symmetric state-safety ceiling; directory-heavy trees still require workload testing |
 | Explorer status badge table | 131,072 entries | Bounded shared-memory mapping; prioritizes error and active-transfer items before synced entries |
 | Idle upload session retention | 7 days by default | Configurable via `upload_session_retention_days` (`1..365`); Web Trash is never auto-purged |
+| Deletion tombstone retention | 30 days by default | Configurable via `tombstone_retention_days` (`1..3650`) for offline directory reconciliation; Web Trash is never auto-purged |
 | Compatibility whole-file/Web request | 256 MiB by default | Separate buffered FCL-Web endpoint; configurable through `max_upload_bytes` |
 
 These are application/protocol ceilings, not storage guarantees. Available

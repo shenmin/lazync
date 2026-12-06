@@ -8,9 +8,11 @@ uses
     Classes,
     SyncObjs,
     nc_hash,
-    nc_hash_index;
+    nc_hash_index,
+    nc_tombstone_store;
 
 type
+    Tnc_path_access_check = procedure(const relative_path : string) of object;
     Tnc_library_change_kind = (
         nc_library_file_upsert,
         nc_library_file_delete,
@@ -65,6 +67,8 @@ type
         f_directory_list_cache : TStringList;
         f_file_list_cache : TStringList;
         f_hash_index : Tnc_hash_index;
+        f_tombstones : Tnc_tombstone_store;
+        f_tombstone_retention_days : Integer;
         f_listing_cache_valid : Boolean;
         f_lock : TCriticalSection;
         f_instance_lock : TFileStream;
@@ -111,6 +115,10 @@ type
         procedure recover_transactions_unlocked;
         procedure remove_hash_cache_unlocked(relative_path : string);
         procedure set_default_version_count(value : Integer);
+        procedure set_tombstone_retention_days(value : Integer);
+        function get_tombstones_purged_before_unix : Int64;
+        function delete_live_file_to_trash_unlocked(normalized_path : string;
+            expected_current_hash : string) : string;
         function create_version_unlocked(relative_path : string;
             purge_versions : Boolean = true;
             live_file_replaced : Boolean = false) : string;
@@ -149,6 +157,9 @@ type
         procedure create_live_directory(relative_path : string);
         function ensure_live_directory(relative_path : string) : Boolean;
         procedure delete_live_directory(relative_path : string);
+        procedure delete_live_directory_recursive(relative_path : string;
+            max_count : Integer; access_check : Tnc_path_access_check;
+            out deleted_files : Integer; out deleted_directories : Integer);
         function directory_exists(relative_path : string) : Boolean;
         function live_file_path(relative_path : string) : string;
         procedure ensure_live_parent(relative_path : string);
@@ -190,6 +201,19 @@ type
             max_count : Integer = 10000) : Tnc_trash_entries;
         function restore_trash_entry(trash_id : string) : string;
         procedure move_live_file(source_relative_path : string; target_relative_path : string);
+        procedure move_live_file_checked(source_relative_path : string;
+            target_relative_path : string; expected_source_hash : string;
+            out moved_size : Int64; out moved_hash : string;
+            out moved_file_id : string);
+        procedure flush_tombstones(only_if_due : Boolean = true);
+        function lookup_tombstone(relative_path : string;
+            out entry : Tnc_tombstone_entry) : Boolean;
+        function list_tombstones_after(after_path : string; limit : Integer;
+            since_unix : Int64; filter : Tnc_tombstone_filter;
+            out next_after : string;
+            out has_more : Boolean) : Tnc_tombstone_entries;
+        function run_tombstone_maintenance(force : Boolean;
+            out swept_count : Int64) : Int64;
         procedure list_relative_files(list : TStrings; max_count : Integer = 10000);
         function list_directory(relative_path : string;
             max_count : Integer = 10000) : Tnc_library_entries;
@@ -225,6 +249,10 @@ type
         property locks_path : string read get_locks_path;
         property index_path : string read get_index_path;
         property default_version_count : Integer read f_default_version_count write set_default_version_count;
+        property tombstone_retention_days : Integer
+            read f_tombstone_retention_days write set_tombstone_retention_days;
+        property tombstones_purged_before_unix : Int64
+            read get_tombstones_purged_before_unix;
         property on_change : Tnc_library_change_handler read f_on_change
             write f_on_change;
     end;
@@ -262,6 +290,8 @@ begin
     f_file_list_cache.CaseSensitive := true;
     f_file_list_cache.Duplicates := dupError;
     f_hash_index := nil;
+    f_tombstones := nil;
+    f_tombstone_retention_days := nc_default_tombstone_retention_days;
     f_listing_cache_valid := false;
     f_lock := TCriticalSection.Create;
     f_instance_lock := nil;
@@ -277,8 +307,45 @@ procedure Tnc_file_library.notify_change_unlocked(
     kind : Tnc_library_change_kind; relative_path : string;
     source_path : string; file_size : Int64; content_hash : string;
     file_id : string);
+var
+    now_unix : Int64;
 begin
     invalidate_listing_cache_unlocked;
+
+    if Assigned(f_tombstones) then
+    begin
+        now_unix := DateTimeToUnix(Now, false);
+
+        case kind of
+            nc_library_file_upsert:
+            begin
+                if source_path <> '' then
+                begin
+                    f_tombstones.record_file_tombstone(source_path, now_unix,
+                        file_size, content_hash, file_id, relative_path);
+                end;
+
+                f_tombstones.remove_tombstone_and_ancestors(relative_path);
+            end;
+
+            nc_library_file_delete:
+            begin
+                f_tombstones.record_file_tombstone(relative_path, now_unix,
+                    file_size, content_hash, file_id, '');
+            end;
+
+            nc_library_directory_upsert:
+            begin
+                f_tombstones.remove_tombstone_and_ancestors(relative_path);
+            end;
+
+            nc_library_directory_delete:
+            begin
+                f_tombstones.record_directory_tombstone(relative_path,
+                    now_unix);
+            end;
+        end;
+    end;
 
     if Assigned(f_on_change) then
     begin
@@ -289,6 +356,7 @@ end;
 
 destructor Tnc_file_library.destroy;
 begin
+    f_tombstones.Free;
     f_hash_index.Free;
     f_instance_lock.Free;
     f_lock.Free;
@@ -306,6 +374,35 @@ begin
     end;
 
     f_default_version_count := value;
+end;
+
+procedure Tnc_file_library.set_tombstone_retention_days(value : Integer);
+begin
+    if (value < nc_min_tombstone_retention_days) or
+        (value > nc_max_tombstone_retention_days) then
+    begin
+        nc_raise_error(nc_error_config_invalid,
+            'Tombstone retention days must be between 1 and 3650.', 500);
+    end;
+
+    f_tombstone_retention_days := value;
+
+    if Assigned(f_tombstones) then
+    begin
+        f_tombstones.retention_days := value;
+    end;
+end;
+
+function Tnc_file_library.get_tombstones_purged_before_unix : Int64;
+begin
+    if Assigned(f_tombstones) then
+    begin
+        result := f_tombstones.purged_before_unix;
+    end
+    else
+    begin
+        result := 0;
+    end;
 end;
 
 function Tnc_file_library.get_files_path : string;
@@ -419,6 +516,19 @@ begin
         nc_assert_path_has_no_links(index_path);
         acquire_instance_lock_unlocked;
         nc_ensure_storage_schema(meta_path, tmp_path);
+
+        if not Assigned(f_tombstones) then
+        begin
+            f_tombstones := Tnc_tombstone_store.create(
+                nc_join_path(meta_path, 'tombstones'), tmp_path,
+                f_tombstone_retention_days);
+            f_tombstones.initialize;
+        end
+        else
+        begin
+            f_tombstones.retention_days := f_tombstone_retention_days;
+        end;
+
         recover_transactions_unlocked;
         cleanup_temp_files_unlocked;
 
@@ -426,6 +536,11 @@ begin
         begin
             f_hash_index := Tnc_hash_index.create(
                 nc_join_path(meta_path, 'hashes'), tmp_path);
+        end;
+
+        if Assigned(f_tombstones) then
+        begin
+            f_tombstones.flush(false);
         end;
     finally
         f_lock.Release;
@@ -674,6 +789,156 @@ begin
         notify_change_unlocked(nc_library_directory_delete,
             normalized_path);
     finally
+        f_lock.Release;
+    end;
+end;
+
+function nc_compare_paths_deepest_first(list : TStringList; index1 : Integer;
+    index2 : Integer) : Integer;
+var
+    depth1 : Integer;
+    depth2 : Integer;
+    pos_index : Integer;
+    path1 : string;
+    path2 : string;
+begin
+    path1 := list[index1];
+    path2 := list[index2];
+    depth1 := 0;
+    depth2 := 0;
+
+    for pos_index := 1 to Length(path1) do
+    begin
+        if path1[pos_index] = '/' then
+        begin
+            Inc(depth1);
+        end;
+    end;
+
+    for pos_index := 1 to Length(path2) do
+    begin
+        if path2[pos_index] = '/' then
+        begin
+            Inc(depth2);
+        end;
+    end;
+
+    if depth1 <> depth2 then
+    begin
+        result := depth2 - depth1;
+    end
+    else
+    begin
+        result := CompareStr(path2, path1);
+    end;
+end;
+
+procedure Tnc_file_library.delete_live_directory_recursive(
+    relative_path : string; max_count : Integer;
+    access_check : Tnc_path_access_check; out deleted_files : Integer;
+    out deleted_directories : Integer);
+var
+    dir_index : Integer;
+    directory_path : string;
+    file_index : Integer;
+    normalized_path : string;
+    scanned_count : Integer;
+    sub_directories : TStringList;
+    sub_files : TStringList;
+    sub_path : string;
+begin
+    deleted_files := 0;
+    deleted_directories := 0;
+
+    if (max_count < 1) or (max_count > 1000000) then
+    begin
+        nc_raise_error(nc_error_bad_request, 'Listing limit is invalid.', 400);
+    end;
+
+    f_lock.Acquire;
+    sub_files := TStringList.Create;
+    sub_directories := TStringList.Create;
+    try
+        normalized_path := normalize_library_path_unlocked(relative_path);
+
+        if Assigned(access_check) then
+        begin
+            access_check(normalized_path);
+        end;
+
+        directory_path := live_directory_path_unlocked(normalized_path);
+
+        if not SysUtils.DirectoryExists(directory_path) then
+        begin
+            if nc_path_exists(directory_path) then
+            begin
+                nc_raise_error(nc_error_conflict,
+                    'A file or unsupported entry exists at the directory path.',
+                    409);
+            end;
+
+            nc_raise_error(nc_error_not_found, 'Directory not found.', 404);
+        end;
+
+        nc_assert_path_has_no_links(directory_path);
+        sub_files.CaseSensitive := true;
+        sub_directories.CaseSensitive := true;
+        scanned_count := 0;
+        collect_listing_unlocked(directory_path, normalized_path, sub_files,
+            sub_directories, max_count, scanned_count);
+
+        if Assigned(access_check) then
+        begin
+            for dir_index := 0 to sub_directories.Count - 1 do
+            begin
+                access_check(sub_directories[dir_index]);
+            end;
+
+            for file_index := 0 to sub_files.Count - 1 do
+            begin
+                access_check(sub_files[file_index]);
+            end;
+        end;
+
+        sub_files.CustomSort(@nc_compare_paths_deepest_first);
+        sub_directories.CustomSort(@nc_compare_paths_deepest_first);
+
+        for file_index := 0 to sub_files.Count - 1 do
+        begin
+            delete_live_file_to_trash_unlocked(sub_files[file_index], '');
+            Inc(deleted_files);
+        end;
+
+        for dir_index := 0 to sub_directories.Count - 1 do
+        begin
+            sub_path := sub_directories[dir_index];
+
+            if not RemoveDir(live_directory_path_unlocked(sub_path)) then
+            begin
+                nc_raise_error(nc_error_storage_failure,
+                    'Unable to delete child directory: ' + sub_path);
+            end;
+
+            notify_change_unlocked(nc_library_directory_delete, sub_path);
+            Inc(deleted_directories);
+        end;
+
+        if not RemoveDir(directory_path) then
+        begin
+            nc_raise_error(nc_error_storage_failure,
+                'Unable to delete directory.');
+        end;
+
+        notify_change_unlocked(nc_library_directory_delete, normalized_path);
+        Inc(deleted_directories);
+
+        if Assigned(f_tombstones) then
+        begin
+            f_tombstones.flush(true);
+        end;
+    finally
+        sub_directories.Free;
+        sub_files.Free;
         f_lock.Release;
     end;
 end;
@@ -1115,6 +1380,15 @@ begin
                 begin
                     nc_delete_file_checked(source_mapping);
                 end;
+
+                if Assigned(f_tombstones) then
+                begin
+                    f_tombstones.record_file_tombstone(source_relative,
+                        DateTimeToUnix(Now, false), 0, '', current_file_id,
+                        target_relative);
+                    f_tombstones.remove_tombstone_and_ancestors(
+                        target_relative);
+                end;
             end
             else
             begin
@@ -1172,6 +1446,13 @@ begin
                 begin
                     nc_delete_file_checked(source_mapping);
                 end;
+
+                if Assigned(f_tombstones) then
+                begin
+                    f_tombstones.record_file_tombstone(source_relative,
+                        DateTimeToUnix(Now, false), 0, '', current_file_id,
+                        '');
+                end;
             end
             else
             begin
@@ -1224,6 +1505,12 @@ begin
                 if nc_path_exists(metadata_path) then
                 begin
                     nc_delete_file_checked(metadata_path);
+                end;
+
+                if Assigned(f_tombstones) then
+                begin
+                    f_tombstones.remove_tombstone_and_ancestors(
+                        target_relative);
                 end;
             end
             else
@@ -1827,8 +2114,8 @@ begin
     end;
 end;
 
-function Tnc_file_library.delete_live_file_to_trash(relative_path : string;
-    expected_current_hash : string) : string;
+function Tnc_file_library.delete_live_file_to_trash_unlocked(
+    normalized_path : string; expected_current_hash : string) : string;
 var
     current_file_id : string;
     data_path : string;
@@ -1839,8 +2126,81 @@ var
     mapping_path : string;
     metadata_path : string;
     normalized_expected : string;
-    normalized_path : string;
     transaction_path : string;
+begin
+    normalized_expected := LowerCase(Trim(expected_current_hash));
+    file_path := live_file_path_unlocked(normalized_path);
+
+    if not SysUtils.FileExists(file_path) then
+    begin
+        nc_raise_error(nc_error_not_found, 'File not found.', 404);
+    end;
+
+    current_size_and_hash_unlocked(normalized_path, file_path,
+        deleted_size, deleted_hash);
+
+    if (normalized_expected <> '') and (normalized_expected <> '*') and
+        (deleted_hash <> normalized_expected) then
+    begin
+        nc_raise_error(nc_error_conflict,
+            'The current file has changed.', 412);
+    end;
+
+    current_file_id := find_file_id_unlocked(normalized_path, true);
+    create_version_unlocked(normalized_path, false);
+    deleted_unix := DateTimeToUnix(Now, false);
+    result := FormatDateTime('yyyymmddhhnnsszzz', LocalTimeToUniversal(Now)) +
+        '-' + nc_make_unique_id;
+    data_path := trash_data_path(result);
+    metadata_path := trash_meta_path(result);
+    nc_ensure_directory(ExtractFileDir(data_path));
+    nc_assert_path_has_no_links(ExtractFileDir(data_path));
+    mapping_path := file_id_mapping_path_unlocked(normalized_path);
+    transaction_path := nc_join_path(locks_path, nc_make_unique_id + '.txn');
+    write_transaction_unlocked(transaction_path,
+        'operation=delete' + LineEnding +
+        'source_path=' + normalized_path + LineEnding +
+        'file_id=' + current_file_id + LineEnding +
+        'trash_id=' + result + LineEnding);
+
+    try
+        nc_write_string_file_atomic(metadata_path, tmp_path,
+            'path=' + normalized_path + LineEnding +
+            'file_id=' + current_file_id + LineEnding +
+            'size=' + IntToStr(deleted_size) + LineEnding +
+            'deleted_unix=' + IntToStr(deleted_unix) + LineEnding);
+        nc_atomic_move_file(file_path, data_path);
+        remove_hash_cache_unlocked(normalized_path);
+        purge_old_versions_unlocked(normalized_path);
+
+        if nc_path_exists(mapping_path) then
+        begin
+            nc_delete_file_checked(mapping_path);
+        end;
+
+        nc_delete_file_checked(transaction_path);
+    except
+        recover_transaction_unlocked(transaction_path);
+
+        if (not SysUtils.FileExists(data_path)) or
+            SysUtils.FileExists(file_path) then
+        begin
+            raise;
+        end;
+
+        { The file reached the trash, so the delete counts as done and
+          must still be published and drop its cached state. }
+        remove_hash_cache_unlocked(normalized_path);
+    end;
+
+    notify_change_unlocked(nc_library_file_delete, normalized_path, '',
+        deleted_size, deleted_hash, current_file_id);
+end;
+
+function Tnc_file_library.delete_live_file_to_trash(relative_path : string;
+    expected_current_hash : string) : string;
+var
+    normalized_expected : string;
 begin
     normalized_expected := LowerCase(Trim(expected_current_hash));
 
@@ -1853,73 +2213,9 @@ begin
 
     f_lock.Acquire;
     try
-        normalized_path := normalize_library_path_unlocked(relative_path);
-        file_path := live_file_path_unlocked(normalized_path);
-
-        if not SysUtils.FileExists(file_path) then
-        begin
-            nc_raise_error(nc_error_not_found, 'File not found.', 404);
-        end;
-
-        current_size_and_hash_unlocked(normalized_path, file_path,
-            deleted_size, deleted_hash);
-
-        if (normalized_expected <> '') and (normalized_expected <> '*') and
-            (deleted_hash <> normalized_expected) then
-        begin
-            nc_raise_error(nc_error_conflict,
-                'The current file has changed.', 412);
-        end;
-
-        current_file_id := find_file_id_unlocked(normalized_path, true);
-        create_version_unlocked(normalized_path, false);
-        deleted_unix := DateTimeToUnix(Now, false);
-        result := FormatDateTime('yyyymmddhhnnsszzz', LocalTimeToUniversal(Now)) +
-            '-' + nc_make_unique_id;
-        data_path := trash_data_path(result);
-        metadata_path := trash_meta_path(result);
-        nc_ensure_directory(ExtractFileDir(data_path));
-        nc_assert_path_has_no_links(ExtractFileDir(data_path));
-        mapping_path := file_id_mapping_path_unlocked(normalized_path);
-        transaction_path := nc_join_path(locks_path, nc_make_unique_id + '.txn');
-        write_transaction_unlocked(transaction_path,
-            'operation=delete' + LineEnding +
-            'source_path=' + normalized_path + LineEnding +
-            'file_id=' + current_file_id + LineEnding +
-            'trash_id=' + result + LineEnding);
-
-        try
-            nc_write_string_file_atomic(metadata_path, tmp_path,
-                'path=' + normalized_path + LineEnding +
-                'file_id=' + current_file_id + LineEnding +
-                'size=' + IntToStr(deleted_size) + LineEnding +
-                'deleted_unix=' + IntToStr(deleted_unix) + LineEnding);
-            nc_atomic_move_file(file_path, data_path);
-            remove_hash_cache_unlocked(normalized_path);
-            purge_old_versions_unlocked(normalized_path);
-
-            if nc_path_exists(mapping_path) then
-            begin
-                nc_delete_file_checked(mapping_path);
-            end;
-
-            nc_delete_file_checked(transaction_path);
-        except
-            recover_transaction_unlocked(transaction_path);
-
-            if (not SysUtils.FileExists(data_path)) or
-                SysUtils.FileExists(file_path) then
-            begin
-                raise;
-            end;
-
-            { The file reached the trash, so the delete counts as done and
-              must still be published and drop its cached state. }
-            remove_hash_cache_unlocked(normalized_path);
-        end;
-
-        notify_change_unlocked(nc_library_file_delete, normalized_path, '',
-            deleted_size, deleted_hash, current_file_id);
+        result := delete_live_file_to_trash_unlocked(
+            normalize_library_path_unlocked(relative_path),
+            normalized_expected);
     finally
         f_lock.Release;
     end;
@@ -2353,17 +2649,45 @@ end;
 procedure Tnc_file_library.move_live_file(source_relative_path : string;
     target_relative_path : string);
 var
-    current_file_id : string;
+    moved_file_id : string;
     moved_hash : string;
     moved_size : Int64;
+begin
+    move_live_file_checked(source_relative_path, target_relative_path, '',
+        moved_size, moved_hash, moved_file_id);
+end;
+
+procedure Tnc_file_library.move_live_file_checked(
+    source_relative_path : string; target_relative_path : string;
+    expected_source_hash : string; out moved_size : Int64;
+    out moved_hash : string; out moved_file_id : string);
+var
+    current_file_id : string;
+    normalized_expected : string;
     source_mapping_path : string;
     source_path : string;
     source_relative : string;
+    target_hash : string;
+    target_id : string;
     target_mapping_path : string;
     target_path : string;
     target_relative : string;
+    target_size : Int64;
+    tombstone : Tnc_tombstone_entry;
     transaction_path : string;
 begin
+    moved_size := 0;
+    moved_hash := '';
+    moved_file_id := '';
+    normalized_expected := LowerCase(Trim(expected_source_hash));
+
+    if (normalized_expected <> '') and (normalized_expected <> '*') and
+        (not nc_is_sha256_hex(normalized_expected)) then
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'If-Match must contain a hexadecimal SHA-256 value or *.', 400);
+    end;
+
     f_lock.Acquire;
     try
         source_relative := normalize_library_path_unlocked(source_relative_path);
@@ -2373,7 +2697,46 @@ begin
 
         if not SysUtils.FileExists(source_path) then
         begin
+            { Idempotent retry after a lost move response: if the caller
+              pinned a concrete SHA-256, the source tombstone points at this
+              exact target with the same hash and file identity, and the live
+              target still has that hash, succeed without duplicating events. }
+            if (normalized_expected <> '') and (normalized_expected <> '*') and
+                (source_relative <> target_relative) and
+                SysUtils.FileExists(target_path) and Assigned(f_tombstones) and
+                f_tombstones.lookup(source_relative, tombstone) and
+                (tombstone.kind = nc_tombstone_file) and
+                (tombstone.moved_to = target_relative) and
+                (tombstone.content_hash = normalized_expected) then
+            begin
+                target_id := find_file_id_unlocked(target_relative, false);
+
+                if (target_id <> '') and (target_id = tombstone.file_id) then
+                begin
+                    current_size_and_hash_unlocked(target_relative,
+                        target_path, target_size, target_hash);
+
+                    if target_hash = normalized_expected then
+                    begin
+                        moved_size := target_size;
+                        moved_hash := target_hash;
+                        moved_file_id := target_id;
+                        exit;
+                    end;
+                end;
+            end;
+
             nc_raise_error(nc_error_not_found, 'Source file not found.', 404);
+        end;
+
+        current_size_and_hash_unlocked(source_relative, source_path,
+            moved_size, moved_hash);
+
+        if (normalized_expected <> '') and (normalized_expected <> '*') and
+            (moved_hash <> normalized_expected) then
+        begin
+            nc_raise_error(nc_error_conflict,
+                'The source file has changed.', 412);
         end;
 
         if nc_path_exists(target_path) then
@@ -2392,8 +2755,7 @@ begin
         end;
 
         current_file_id := find_file_id_unlocked(source_relative, true);
-        current_size_and_hash_unlocked(source_relative, source_path,
-            moved_size, moved_hash);
+        moved_file_id := current_file_id;
         ensure_parent_dir_unlocked(target_path);
         transaction_path := nc_join_path(locks_path, nc_make_unique_id + '.txn');
         write_transaction_unlocked(transaction_path,
@@ -2430,12 +2792,89 @@ begin
             seed_hash_unlocked(target_relative, target_path, moved_hash);
         end;
 
-        notify_change_unlocked(nc_library_file_delete, source_relative, '',
-            moved_size, moved_hash, current_file_id);
         notify_change_unlocked(nc_library_file_upsert, target_relative,
             source_relative, moved_size, moved_hash, current_file_id);
     finally
         f_lock.Release;
+    end;
+end;
+
+procedure Tnc_file_library.flush_tombstones(only_if_due : Boolean);
+begin
+    if Assigned(f_tombstones) then
+    begin
+        f_tombstones.flush(only_if_due);
+    end;
+end;
+
+function Tnc_file_library.lookup_tombstone(relative_path : string;
+    out entry : Tnc_tombstone_entry) : Boolean;
+var
+    normalized_path : string;
+begin
+    f_lock.Acquire;
+    try
+        normalized_path := normalize_library_path_unlocked(relative_path);
+    finally
+        f_lock.Release;
+    end;
+
+    if Assigned(f_tombstones) then
+    begin
+        result := f_tombstones.lookup(normalized_path, entry);
+    end
+    else
+    begin
+        result := false;
+    end;
+end;
+
+function Tnc_file_library.list_tombstones_after(after_path : string;
+    limit : Integer; since_unix : Int64; filter : Tnc_tombstone_filter;
+    out next_after : string;
+    out has_more : Boolean) : Tnc_tombstone_entries;
+var
+    normalized_after : string;
+begin
+    if Trim(after_path) = '' then
+    begin
+        normalized_after := '';
+    end
+    else
+    begin
+        f_lock.Acquire;
+        try
+            normalized_after := normalize_library_path_unlocked(after_path);
+        finally
+            f_lock.Release;
+        end;
+    end;
+
+    if Assigned(f_tombstones) then
+    begin
+        result := f_tombstones.list_after(normalized_after, limit, since_unix,
+            filter, next_after, has_more);
+    end
+    else
+    begin
+        result := nil;
+        next_after := normalized_after;
+        has_more := false;
+    end;
+end;
+
+function Tnc_file_library.run_tombstone_maintenance(force : Boolean;
+    out swept_count : Int64) : Int64;
+begin
+    swept_count := 0;
+
+    if Assigned(f_tombstones) then
+    begin
+        result := f_tombstones.run_maintenance(force, swept_count);
+    end
+    else
+    begin
+        result := 0;
     end;
 end;
 

@@ -193,6 +193,7 @@ private_key_file=
 library_path=/srv/lazync/default
 default_version_count=8
 upload_session_retention_days=7
+tombstone_retention_days=30
 
 [logging]
 log_file=/var/log/lazync/lazync-server.log
@@ -225,8 +226,10 @@ proxy request-body limit at or above the larger enabled request size, and use a
 finite per-request timeout compatible with the client's 120-second transfer
 timeout. Also bound concurrent connections, headers, and idle time; the proxy is
 the first resource-control layer for a WAN-facing deployment. `upload_session_retention_days` (`1..365`, default `7`) sets how long idle
-resumable upload sessions remain on disk before automatic cleanup; Web Trash
-items are never purged automatically. Upgrading an existing Schema `1` library
+resumable upload sessions remain on disk before automatic cleanup, and
+`tombstone_retention_days` (`1..3650`, default `30`) sets how long file and
+directory deletion tombstones are kept for offline client reconciliation; Web
+Trash items are never purged automatically. Upgrading an existing Schema `1` library
 automatically shards `.lazync/index`, `.lazync/versions`, and `.lazync/trash`
 to Schema `2` on startup.
 Configure HSTS at the proxy after HTTPS is verified; the backend cannot add it

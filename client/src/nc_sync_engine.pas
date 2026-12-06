@@ -63,7 +63,8 @@ type
         nc_sync_skipped,
         nc_sync_remote_deleted,
         nc_sync_remote_kept,
-        nc_sync_mass_delete_prompt
+        nc_sync_mass_delete_prompt,
+        nc_sync_conflict_copy
     );
 
     Tnc_sync_event = record
@@ -121,7 +122,13 @@ type
         f_local_dirty : Tnc_string_map;
         f_capabilities_checked : Boolean;
         f_can_propagate_file_delete : Boolean;
+        f_can_move_file : Boolean;
         f_can_delete_empty_directory : Boolean;
+        f_has_tombstones : Boolean;
+        f_last_renamed_from : string;
+        f_rename_hints : Tnc_string_map;
+        f_remote_move_targets : Tnc_string_map;
+        f_deferred_remote_dir_deletes : Tnc_string_map;
         f_mass_delete_choice : Tnc_mass_delete_choice;
         f_mass_delete_file_limit : Integer;
         f_mass_delete_min_percent_files : Integer;
@@ -283,7 +290,56 @@ type
         procedure process_directory(relative_path : string;
             remote_files : Tnc_string_map; remote_directories : Tnc_string_map;
             http_client : Tnc_http_client; var state_changed : Boolean);
-        procedure process_file(file_item : TObject);
+        procedure process_file(file_item : TObject;
+            http_client : Tnc_http_client = nil;
+            remote_directories : Tnc_string_map = nil);
+        function remote_path_is_writable(
+            const relative_path : string) : Boolean;
+        function resolve_rename_hint(
+            const target_relative_path : string) : string;
+        function download_partial_path(const relative_path : string;
+            const content_hash : string) : string;
+        function stage_deleted_file_for_remote_move(
+            const source_relative_path : string;
+            const local_source_path : string;
+            const content_hash : string) : Boolean;
+        procedure prepare_remote_move_targets_for_changes(changes : TObject);
+        procedure prepare_remote_move_targets_for_scan(
+            remote_files : Tnc_string_map; local_files : Tnc_string_map;
+            read_roots : TStrings; sync_scope_known : Boolean);
+        procedure ensure_remote_parent_directories(
+            const relative_path : string;
+            remote_directories : Tnc_string_map;
+            http_client : Tnc_http_client; var state_changed : Boolean;
+            force_check : Boolean = false);
+        function has_pending_remote_work_under_prefix(
+            const dir_prefix : string) : Boolean;
+        procedure fetch_remote_directory_tombstones(
+            http_client : Tnc_http_client; tombstones : Tnc_string_map);
+        procedure process_remote_directory_deletions(
+            remote_directories : Tnc_string_map;
+            local_directories : Tnc_string_map; read_roots : TStrings;
+            sync_scope_known : Boolean; http_client : Tnc_http_client;
+            var state_changed : Boolean);
+        function execute_remote_file_move(
+            const source_relative_path : string; target_item : TObject;
+            const verified_hash : string; http_client : Tnc_http_client;
+            remote_files : Tnc_string_map;
+            remote_directories : Tnc_string_map;
+            var state_changed : Boolean) : Boolean;
+        procedure pair_local_moves_in_scan(local_files : Tnc_string_map;
+            remote_files : Tnc_string_map;
+            remote_directories : Tnc_string_map;
+            http_client : Tnc_http_client; var state_changed : Boolean);
+        function try_pair_local_move_from_missing(target_item : TObject;
+            http_client : Tnc_http_client;
+            remote_directories : Tnc_string_map;
+            var state_changed : Boolean) : Boolean;
+        function has_pending_move_partner_for_missing : Boolean;
+        function preserve_local_conflict_copy(remote_object : TObject;
+            local_object : TObject; const local_hash : string;
+            local_files : Tnc_string_map; from_full_scan : Boolean;
+            out retry_shortly : Boolean) : Boolean;
         procedure register_failure(relative_path : string; signature : string;
             retry_delay_ms : QWord; remote_hash : string = '';
             work_kind : Tnc_work_item_kind = nc_work_upload;
@@ -331,8 +387,10 @@ type
 
         property can_propagate_file_delete : Boolean
             read f_can_propagate_file_delete;
+        property can_move_file : Boolean read f_can_move_file;
         property can_delete_empty_directory : Boolean
             read f_can_delete_empty_directory;
+        property has_tombstones : Boolean read f_has_tombstones;
         property missing_file_ms : Cardinal read f_missing_file_ms
             write f_missing_file_ms;
         property mass_delete_file_limit : Integer
@@ -768,13 +826,15 @@ begin
                             result_item.status_code := sync_err.http_status;
                             result_item.local_changed :=
                                 sync_err.code = 'local_changed';
-                            { A download is conditional on the version it started
-                              with; 404 or 412 means that version was deleted or
-                              replaced. }
+                            { Re-reconcile against live server metadata when a
+                              download target changed locally, or when an upload
+                              collided with a concurrent remote file update. }
                             result_item.remote_changed :=
-                                (f_kind = nc_transfer_download) and
+                                (sync_err.code = 'remote_changed') or
+                                ((f_kind = nc_transfer_download) and
                                 ((sync_err.http_status = 404) or
-                                (sync_err.http_status = 412));
+                                (sync_err.http_status = 412) or
+                                (sync_err.code = 'sync_conflict')));
                             result_item.conflict :=
                                 (not result_item.local_changed) and
                                 (not result_item.remote_changed) and
@@ -904,7 +964,10 @@ begin
     f_last_state_save := 0;
     f_capabilities_checked := false;
     f_can_propagate_file_delete := false;
+    f_can_move_file := false;
     f_can_delete_empty_directory := false;
+    f_has_tombstones := false;
+    f_last_renamed_from := '';
     f_mass_delete_choice := nc_mass_delete_undecided;
     f_mass_delete_prompted := false;
     f_missing_file_ms := nc_sync_missing_file_ms;
@@ -936,6 +999,9 @@ begin
     f_filters := TStringList.Create;
     f_missing_directories := Tnc_string_map.create(true);
     f_missing_files := Tnc_string_map.create(true);
+    f_rename_hints := Tnc_string_map.create(false);
+    f_remote_move_targets := Tnc_string_map.create(true);
+    f_deferred_remote_dir_deletes := Tnc_string_map.create(false);
     f_pending := Tnc_string_map.create(true);
     f_local_dirty := Tnc_string_map.create(false);
     f_read_roots := TStringList.Create;
@@ -1020,6 +1086,9 @@ begin
     f_read_roots.Free;
     f_missing_directories.Free;
     f_missing_files.Free;
+    f_remote_move_targets.Free;
+    f_deferred_remote_dir_deletes.Free;
+    f_rename_hints.Free;
     f_pending.Free;
     f_local_dirty.Free;
     f_filters.Free;
@@ -1511,6 +1580,50 @@ begin
     end;
 end;
 
+procedure nc_check_upload_remote_changed(const response : Tnc_http_result);
+var
+    body_text : RawByteString;
+    err_data : TJSONData;
+    msg_lower : string;
+    server_msg : string;
+begin
+    if response.status_code = 412 then
+    begin
+        raise Tnc_error.create('remote_changed', response.error_message, 412);
+    end;
+
+    if (response.status_code <> 409) or (Length(response.body) = 0) then
+    begin
+        exit;
+    end;
+
+    err_data := nil;
+    try
+        body_text := response.body;
+        SetCodePage(body_text, CP_UTF8, false);
+        try
+            err_data := GetJSON(UTF8String(body_text));
+        except
+            err_data := nil;
+        end;
+
+        if err_data is TJSONObject then
+        begin
+            server_msg := TJSONObject(err_data).Get('message', '');
+            msg_lower := LowerCase(server_msg);
+
+            if (Pos('current file has changed', msg_lower) > 0) or
+                (Pos('file already exists', msg_lower) > 0) or
+                (Pos('current file does not exist', msg_lower) > 0) then
+            begin
+                raise Tnc_error.create('remote_changed', server_msg, 409);
+            end;
+        end;
+    finally
+        err_data.Free;
+    end;
+end;
+
 procedure Tnc_sync_engine.execute_upload_job(job_object : TObject;
     result_object : TObject; http_client : Tnc_http_client);
 var
@@ -1598,6 +1711,7 @@ begin
 
             if not response.ok then
             begin
+                nc_check_upload_remote_changed(response);
                 raise Tnc_sync_http_error.create(response);
             end;
 
@@ -1720,6 +1834,7 @@ begin
 
             if not response.ok then
             begin
+                nc_check_upload_remote_changed(response);
                 raise Tnc_sync_http_error.create(response);
             end;
 
@@ -1753,7 +1868,8 @@ begin
             begin
                 { The session holds a snapshot that will never be committed;
                   release it instead of leaving it to expire on the server. }
-                if ((sync_err.code = 'local_changed') or job.is_cancelled) and
+                if ((sync_err.code = 'local_changed') or
+                    (sync_err.code = 'remote_changed') or job.is_cancelled) and
                     (upload_id <> '') and Assigned(http_client) and
                     (not Terminated) then
                 begin
@@ -3430,6 +3546,8 @@ end;
 procedure Tnc_sync_engine.set_state(relative_path : string; size : Int64;
     modified : Int64; content_hash : string);
 var
+    ancestor : string;
+    slash_pos : Integer;
     state_item : Tnc_sync_state_item;
     state_obj : TObject;
 begin
@@ -3451,6 +3569,20 @@ begin
     clear_missing_local_file(relative_path);
     clear_missing_local_directory_and_ancestors(relative_path);
     f_work_queue.complete_path(relative_path);
+    ancestor := relative_path;
+    slash_pos := LastDelimiter('/', ancestor);
+
+    while slash_pos > 0 do
+    begin
+        ancestor := Copy(ancestor, 1, slash_pos - 1);
+
+        if not file_is_filtered(ancestor, true) then
+        begin
+            add_directory_state(ancestor);
+        end;
+
+        slash_pos := LastDelimiter('/', ancestor);
+    end;
 end;
 
 procedure Tnc_sync_engine.register_failure(relative_path : string;
@@ -3686,6 +3818,14 @@ begin
         EncodeURLElement(relative_path);
     response := http_client.post_json(url, '{}', 30000);
 
+    if (not response.ok) and (response.status_code = 404) and
+        (Pos('/', relative_path) > 0) then
+    begin
+        ensure_remote_parent_directories(relative_path, remote_directories,
+            http_client, state_changed, true);
+        response := http_client.post_json(url, '{}', 30000);
+    end;
+
     if not response.ok then
     begin
         if response.status_code = 409 then
@@ -3748,6 +3888,146 @@ begin
     end;
 end;
 
+function Tnc_sync_engine.preserve_local_conflict_copy(remote_object : TObject;
+    local_object : TObject; const local_hash : string;
+    local_files : Tnc_string_map; from_full_scan : Boolean;
+    out retry_shortly : Boolean) : Boolean;
+var
+    attempt : Integer;
+    conflict_file_item : Tnc_sync_file_item;
+    conflict_local_path : string;
+    conflict_rel_path : string;
+    copy_modified : Int64;
+    copy_size : Int64;
+    cur_modified : Int64;
+    cur_size : Int64;
+    local_item : Tnc_sync_file_item;
+    parent_path : string;
+    remote_item : Tnc_sync_remote_item;
+    target_path : string;
+    utc_stamp : string;
+begin
+    result := false;
+    retry_shortly := false;
+
+    if (not Assigned(remote_object)) or (not Assigned(local_object)) then
+    begin
+        exit;
+    end;
+
+    remote_item := Tnc_sync_remote_item(remote_object);
+    local_item := Tnc_sync_file_item(local_object);
+
+    if from_full_scan then
+    begin
+        target_path := local_item.file_path;
+    end
+    else
+    begin
+        target_path := local_file_path(remote_item.relative_path);
+    end;
+
+    if (not FileExists(target_path)) or nc_path_is_link(target_path) then
+    begin
+        exit;
+    end;
+
+    if (not nc_file_free_of_writers(target_path)) or
+        (not get_current_file_info(target_path, cur_size, cur_modified)) or
+        (cur_size <> local_item.size) or
+        (cur_modified <> local_item.modified) then
+    begin
+        retry_shortly := true;
+        exit;
+    end;
+
+    utc_stamp := FormatDateTime('yyyymmdd-hhnnss',
+        UnixToDateTime(DateTimeToUnix(Now, false)));
+    conflict_rel_path := '';
+
+    for attempt := 0 to 99 do
+    begin
+        if not nc_build_conflict_copy_path(remote_item.relative_path,
+            utc_stamp, Copy(local_hash, 1, 8), attempt,
+            conflict_rel_path) then
+        begin
+            exit;
+        end;
+
+        if file_is_filtered(conflict_rel_path, false) then
+        begin
+            exit;
+        end;
+
+        conflict_local_path := local_file_path(conflict_rel_path);
+
+        if not nc_path_exists(conflict_local_path) then
+        begin
+            break;
+        end;
+
+        conflict_rel_path := '';
+    end;
+
+    if conflict_rel_path = '' then
+    begin
+        exit;
+    end;
+
+    parent_path := ExtractFileDir(conflict_local_path);
+    nc_assert_path_has_no_links(parent_path);
+    nc_ensure_directory(parent_path);
+    nc_assert_path_has_no_links(parent_path);
+    nc_assert_path_has_no_links(target_path);
+    nc_assert_path_has_no_links(conflict_local_path);
+    nc_atomic_move_file(target_path, conflict_local_path);
+
+    forget_baseline_file(remote_item.relative_path);
+    f_local_dirty.remove(remote_item.relative_path);
+    set_shell_status(target_path, nc_shell_status_uploading);
+    save_state;
+
+    if Assigned(local_files) and from_full_scan then
+    begin
+        local_files.remove(remote_item.relative_path);
+    end;
+
+    if get_current_file_info(conflict_local_path, copy_size, copy_modified) then
+    begin
+        remember_case_path(conflict_rel_path);
+
+        if remote_path_is_writable(conflict_rel_path) then
+        begin
+            set_shell_status(conflict_local_path, nc_shell_status_uploading);
+            f_local_dirty.put(conflict_rel_path);
+
+            if Assigned(local_files) and from_full_scan and
+                (not local_files.contains(conflict_rel_path)) then
+            begin
+                conflict_file_item := Tnc_sync_file_item.Create;
+                conflict_file_item.file_path := conflict_local_path;
+                conflict_file_item.relative_path := conflict_rel_path;
+                conflict_file_item.size := copy_size;
+                conflict_file_item.modified := copy_modified;
+                local_files.put(conflict_rel_path, conflict_file_item);
+            end;
+        end
+        else
+        begin
+            set_shell_status(conflict_local_path, nc_shell_status_none);
+            f_work_queue.mark_ignored(conflict_rel_path, nc_work_upload,
+                copy_size,
+                'Local conflict copy preserved in read-only folder.',
+                file_signature(copy_size, copy_modified));
+        end;
+    end;
+
+    add_event(nc_sync_conflict_copy, remote_item.relative_path,
+        conflict_rel_path, 200);
+    enqueue_download(remote_item, nil);
+    result := true;
+end;
+
 procedure Tnc_sync_engine.process_remote_file(remote_object : TObject;
     local_files : Tnc_string_map; from_full_scan : Boolean);
 var
@@ -3763,6 +4043,7 @@ var
     options : Tnc_sync_decision_options;
     remote_item : Tnc_sync_remote_item;
     remote_state : Tnc_remote_file_state;
+    retry_shortly : Boolean;
     scope_status : Integer;
     state_item : Tnc_sync_state_item;
     state_obj : TObject;
@@ -3903,6 +4184,29 @@ begin
 
         nc_sync_action_conflict:
         begin
+            if decision.conflict_reason in
+                [nc_conflict_both_added_different,
+                nc_conflict_both_changed_different] then
+            begin
+                if preserve_local_conflict_copy(remote_item, local_item,
+                    local_state.content_hash, local_files, from_full_scan,
+                    retry_shortly) then
+                begin
+                    exit;
+                end;
+
+                if retry_shortly then
+                begin
+                    register_failure(remote_item.relative_path,
+                        failure_signature, f_retry_delay_ms,
+                        remote_item.content_hash, nc_work_download,
+                        remote_item.size, false,
+                        'Waiting for local file writes to settle before saving conflict copy.');
+                    f_deferred_remote_changes.put(remote_item.relative_path);
+                    exit;
+                end;
+            end;
+
             if Assigned(local_item) then
             begin
                 set_shell_status(local_item.file_path, nc_shell_status_error);
@@ -4161,10 +4465,14 @@ begin
 
                 nc_sync_action_delete_local:
                 begin
-                    if not SysUtils.DeleteFile(target_path) then
+                    if not stage_deleted_file_for_remote_move(relative_path,
+                        target_path, state_item.content_hash) then
                     begin
-                        raise Exception.Create(
-                            'Unable to delete the local file after remote deletion.');
+                        if not SysUtils.DeleteFile(target_path) then
+                        begin
+                            raise Exception.Create(
+                                'Unable to delete the local file after remote deletion.');
+                        end;
                     end;
 
                     if Assigned(local_files) then
@@ -4197,7 +4505,8 @@ begin
     end;
 end;
 
-procedure Tnc_sync_engine.process_file(file_item : TObject);
+procedure Tnc_sync_engine.process_file(file_item : TObject;
+    http_client : Tnc_http_client; remote_directories : Tnc_string_map);
 var
     baseline : Tnc_baseline_file_state;
     decision : Tnc_sync_decision;
@@ -4205,9 +4514,11 @@ var
     failure_item : Tnc_sync_failure_item;
     item : Tnc_sync_file_item;
     local_state : Tnc_local_file_state;
+    move_state_changed : Boolean;
     pending_index : Integer;
     pending_item : Tnc_sync_pending_item;
     signature : string;
+    stability_ms : Cardinal;
     state_item : Tnc_sync_state_item;
     state_obj : TObject;
 begin
@@ -4287,8 +4598,22 @@ begin
         exit;
     end;
 
+    stability_ms := nc_sync_stable_file_ms;
+
+    if (not baseline.present) and f_can_move_file and
+        (f_missing_files.count > 0) and
+        (f_missing_file_ms < stability_ms) then
+    begin
+        stability_ms := f_missing_file_ms div 2;
+
+        if stability_ms < 100 then
+        begin
+            stability_ms := 100;
+        end;
+    end;
+
     if (pending_item.changed_at <> 0) and
-        (GetTickCount64 - pending_item.changed_at < nc_sync_stable_file_ms) then
+        (GetTickCount64 - pending_item.changed_at < stability_ms) then
     begin
         exit;
     end;
@@ -4302,6 +4627,24 @@ begin
     end;
 
     f_pending.delete_at(pending_index);
+
+    if (not baseline.present) and Assigned(http_client) and f_can_move_file and
+        (f_missing_files.count > 0) then
+    begin
+        move_state_changed := false;
+
+        if try_pair_local_move_from_missing(item, http_client,
+            remote_directories, move_state_changed) then
+        begin
+            if move_state_changed then
+            begin
+                save_state;
+            end;
+
+            exit;
+        end;
+    end;
+
     enqueue_upload(item, decision.expected_remote_hash);
 end;
 
@@ -4326,6 +4669,7 @@ begin
 
         if change.action = nc_directory_change_overflow then
         begin
+            f_last_renamed_from := '';
             request_scan;
             continue;
         end;
@@ -4334,6 +4678,7 @@ begin
             (Copy(change.relative_path, 1,
             Length('.lazync-client/')) = '.lazync-client/') then
         begin
+            f_last_renamed_from := '';
             continue;
         end;
 
@@ -4353,7 +4698,38 @@ begin
 
         if status = nc_path_ok then
         begin
+            if change.action = nc_directory_change_renamed_from then
+            begin
+                f_last_renamed_from := normalized_path;
+            end
+            else if change.action = nc_directory_change_renamed_to then
+            begin
+                if (f_last_renamed_from <> '') and
+                    (f_last_renamed_from <> normalized_path) and
+                    (nc_path_case_key(f_last_renamed_from) <>
+                    nc_path_case_key(normalized_path)) then
+                begin
+                    if f_rename_hints.count >= 50000 then
+                    begin
+                        f_rename_hints.clear;
+                    end;
+
+                    f_rename_hints.put(normalized_path, nil,
+                        f_last_renamed_from);
+                end;
+
+                f_last_renamed_from := '';
+            end
+            else
+            begin
+                f_last_renamed_from := '';
+            end;
+
             f_local_dirty.put(normalized_path);
+        end
+        else
+        begin
+            f_last_renamed_from := '';
         end;
     end;
 end;
@@ -4366,7 +4742,9 @@ var
     cap_name : string;
     data : TJSONData;
     has_conditional_delete : Boolean;
+    has_conditional_move : Boolean;
     has_empty_dir_delete : Boolean;
+    cap_tombstones : Boolean;
     has_trash_restore : Boolean;
     index : Integer;
     response : Tnc_http_result;
@@ -4380,7 +4758,9 @@ begin
     end;
 
     has_conditional_delete := false;
+    has_conditional_move := false;
     has_empty_dir_delete := false;
+    cap_tombstones := false;
     has_trash_restore := false;
     response_content := response.body;
     SetCodePage(response_content, CP_UTF8, false);
@@ -4409,6 +4789,10 @@ begin
                     begin
                         has_conditional_delete := true;
                     end
+                    else if cap_name = 'conditional_file_move' then
+                    begin
+                        has_conditional_move := true;
+                    end
                     else if cap_name = 'empty_directory_delete' then
                     begin
                         has_empty_dir_delete := true;
@@ -4416,6 +4800,10 @@ begin
                     else if cap_name = 'trash_restore' then
                     begin
                         has_trash_restore := true;
+                    end
+                    else if cap_name = 'tombstones' then
+                    begin
+                        cap_tombstones := true;
                     end;
                 end;
             end;
@@ -4426,9 +4814,931 @@ begin
 
     f_can_propagate_file_delete := has_conditional_delete and
         has_trash_restore;
+    f_can_move_file := f_can_propagate_file_delete and has_conditional_move;
     f_can_delete_empty_directory := f_can_propagate_file_delete and
         has_empty_dir_delete;
+    f_has_tombstones := cap_tombstones;
     f_capabilities_checked := true;
+end;
+
+function Tnc_sync_engine.remote_path_is_writable(
+    const relative_path : string) : Boolean;
+begin
+    result := (not f_write_roots_known) or
+        remote_path_is_readable(relative_path, f_write_roots);
+end;
+
+function Tnc_sync_engine.resolve_rename_hint(
+    const target_relative_path : string) : string;
+var
+    old_prefix : string;
+    prefix : string;
+    slash_pos : Integer;
+begin
+    result := '';
+
+    if (target_relative_path = '') or (f_rename_hints.count = 0) then
+    begin
+        exit;
+    end;
+
+    if f_rename_hints.try_get_value(target_relative_path, result) then
+    begin
+        exit;
+    end;
+
+    prefix := target_relative_path;
+    slash_pos := LastDelimiter('/', prefix);
+
+    while slash_pos > 0 do
+    begin
+        prefix := Copy(prefix, 1, slash_pos - 1);
+
+        if f_rename_hints.try_get_value(prefix, old_prefix) and
+            (old_prefix <> '') then
+        begin
+            result := old_prefix + Copy(target_relative_path,
+                Length(prefix) + 1, MaxInt);
+            exit;
+        end;
+
+        slash_pos := LastDelimiter('/', prefix);
+    end;
+end;
+
+function Tnc_sync_engine.download_partial_path(const relative_path : string;
+    const content_hash : string) : string;
+begin
+    result := nc_join_path(nc_join_path(nc_join_path(f_folder_path,
+        '.lazync-client'), 'downloads'),
+        Copy(nc_sha256_string(relative_path), 1, 32) + '-' +
+        LowerCase(content_hash) + '.part');
+end;
+
+function Tnc_sync_engine.stage_deleted_file_for_remote_move(
+    const source_relative_path : string; const local_source_path : string;
+    const content_hash : string) : Boolean;
+var
+    downloads_dir : string;
+    index : Integer;
+    part_path : string;
+    staged_any : Boolean;
+    target_list : TStringList;
+    target_obj : TObject;
+    target_rel : string;
+    temp_copy : string;
+begin
+    result := false;
+
+    if not f_remote_move_targets.try_get_object(source_relative_path,
+        target_obj) then
+    begin
+        exit;
+    end;
+
+    target_list := TStringList(target_obj);
+
+    if (not Assigned(target_list)) or (target_list.Count = 0) or
+        (not FileExists(local_source_path)) then
+    begin
+        f_remote_move_targets.remove(source_relative_path);
+        exit;
+    end;
+
+    downloads_dir := nc_join_path(nc_join_path(f_folder_path,
+        '.lazync-client'), 'downloads');
+    staged_any := false;
+    try
+        nc_assert_path_has_no_links(downloads_dir);
+        nc_ensure_directory(downloads_dir);
+        nc_assert_path_has_no_links(downloads_dir);
+
+        for index := 0 to target_list.Count - 1 do
+        begin
+            target_rel := target_list[index];
+            part_path := download_partial_path(target_rel, content_hash);
+
+            if FileExists(part_path) then
+            begin
+                continue;
+            end;
+
+            if index = target_list.Count - 1 then
+            begin
+                nc_atomic_move_file(local_source_path, part_path);
+                result := true;
+                staged_any := true;
+            end
+            else
+            begin
+                temp_copy := nc_join_path(downloads_dir,
+                    nc_make_unique_id + '.stage');
+                try
+                    nc_copy_file_checked(local_source_path, temp_copy);
+                    nc_atomic_move_file(temp_copy, part_path);
+                    staged_any := true;
+                except
+                    if nc_path_exists(temp_copy) then
+                    begin
+                        SysUtils.DeleteFile(temp_copy);
+                    end;
+                end;
+            end;
+        end;
+
+        if staged_any and (not result) and FileExists(local_source_path) then
+        begin
+            result := SysUtils.DeleteFile(local_source_path);
+        end;
+    except
+        result := false;
+    end;
+
+    f_remote_move_targets.remove(source_relative_path);
+end;
+
+procedure Tnc_sync_engine.prepare_remote_move_targets_for_changes(
+    changes : TObject);
+var
+    action : string;
+    arr : TJSONArray;
+    change_obj : TJSONObject;
+    delete_by_hash : Tnc_string_map;
+    entry_type : string;
+    ev_hash : string;
+    ev_size : Int64;
+    ev_src : string;
+    index : Integer;
+    later_index : Integer;
+    later_msg : string;
+    later_path : string;
+    msg : string;
+    norm_path : string;
+    norm_src : string;
+    src_rel : string;
+    state_item : Tnc_sync_state_item;
+    state_obj : TObject;
+    superseded : Boolean;
+    target_list : TStringList;
+    target_obj : TObject;
+begin
+    f_remote_move_targets.clear;
+
+    if not (changes is TJSONArray) then
+    begin
+        exit;
+    end;
+
+    arr := TJSONArray(changes);
+    delete_by_hash := Tnc_string_map.create(false);
+    try
+        for index := 0 to arr.Count - 1 do
+        begin
+            if not (arr[index] is TJSONObject) then
+            begin
+                continue;
+            end;
+
+            change_obj := TJSONObject(arr[index]);
+
+            if (change_obj.Get('entry_type', '') = 'file') and
+                (change_obj.Get('action', '') = 'delete') and
+                (nc_check_relative_path(change_obj.Get('path', ''),
+                norm_path, msg) = nc_path_ok) and
+                f_state.try_get_object(norm_path, state_obj) then
+            begin
+                state_item := Tnc_sync_state_item(state_obj);
+                delete_by_hash.put(state_item.content_hash, nil, norm_path);
+            end;
+        end;
+
+        for index := 0 to arr.Count - 1 do
+        begin
+            if not (arr[index] is TJSONObject) then
+            begin
+                continue;
+            end;
+
+            change_obj := TJSONObject(arr[index]);
+            entry_type := change_obj.Get('entry_type', '');
+            action := change_obj.Get('action', '');
+
+            if (entry_type <> 'file') or (action <> 'upsert') then
+            begin
+                continue;
+            end;
+
+            if (nc_check_relative_path(change_obj.Get('path', ''),
+                norm_path, msg) <> nc_path_ok) or
+                file_is_filtered(norm_path, false) or
+                f_active_transfers.contains(norm_path) then
+            begin
+                continue;
+            end;
+
+            ev_size := change_obj.Get('size', Int64(-1));
+            ev_hash := LowerCase(change_obj.Get('sha256', ''));
+
+            if (ev_size < 0) or (not nc_is_sha256_hex(ev_hash)) then
+            begin
+                continue;
+            end;
+
+            if f_state.try_get_object(norm_path, state_obj) and
+                (Tnc_sync_state_item(state_obj).content_hash = ev_hash) then
+            begin
+                continue;
+            end;
+
+            superseded := false;
+
+            for later_index := index + 1 to arr.Count - 1 do
+            begin
+                if (arr[later_index] is TJSONObject) and
+                    (nc_check_relative_path(
+                    TJSONObject(arr[later_index]).Get('path', ''),
+                    later_path, later_msg) = nc_path_ok) and
+                    (later_path = norm_path) then
+                begin
+                    superseded := true;
+                    break;
+                end;
+            end;
+
+            if superseded then
+            begin
+                continue;
+            end;
+
+            src_rel := '';
+            ev_src := change_obj.Get('source_path', '');
+
+            if (ev_src <> '') and
+                (nc_check_relative_path(ev_src, norm_src, msg) = nc_path_ok) and
+                f_state.try_get_object(norm_src, state_obj) then
+            begin
+                state_item := Tnc_sync_state_item(state_obj);
+
+                if (state_item.size = ev_size) and
+                    (state_item.content_hash = ev_hash) then
+                begin
+                    src_rel := norm_src;
+                end;
+            end;
+
+            if src_rel = '' then
+            begin
+                delete_by_hash.try_get_value(ev_hash, src_rel);
+            end;
+
+            if (src_rel <> '') and (src_rel <> norm_path) then
+            begin
+                if f_remote_move_targets.try_get_object(src_rel, target_obj) then
+                begin
+                    target_list := TStringList(target_obj);
+                end
+                else
+                begin
+                    target_list := TStringList.Create;
+                    target_list.CaseSensitive := true;
+                    f_remote_move_targets.put(src_rel, target_list);
+                end;
+
+                if target_list.IndexOf(norm_path) < 0 then
+                begin
+                    target_list.Add(norm_path);
+                end;
+            end;
+        end;
+    finally
+        delete_by_hash.Free;
+    end;
+end;
+
+procedure Tnc_sync_engine.prepare_remote_move_targets_for_scan(
+    remote_files : Tnc_string_map; local_files : Tnc_string_map;
+    read_roots : TStrings; sync_scope_known : Boolean);
+var
+    deleted_by_hash : Tnc_string_map;
+    index : Integer;
+    rel_path : string;
+    remote_item : Tnc_sync_remote_item;
+    src_rel : string;
+    state_item : Tnc_sync_state_item;
+    state_obj : TObject;
+    target_list : TStringList;
+    target_obj : TObject;
+begin
+    f_remote_move_targets.clear;
+
+    if not sync_scope_known then
+    begin
+        exit;
+    end;
+
+    deleted_by_hash := Tnc_string_map.create(false);
+    try
+        for index := 0 to f_state.count - 1 do
+        begin
+            state_item := Tnc_sync_state_item(f_state.object_at(index));
+            rel_path := state_item.relative_path;
+
+            if nc_should_confirm_remote_deletion(sync_scope_known,
+                file_is_filtered(rel_path, false),
+                remote_files.contains(rel_path),
+                remote_path_is_readable(rel_path, read_roots)) and
+                local_files.contains(rel_path) then
+            begin
+                deleted_by_hash.put(state_item.content_hash, nil, rel_path);
+            end;
+        end;
+
+        if deleted_by_hash.count = 0 then
+        begin
+            exit;
+        end;
+
+        for index := 0 to remote_files.count - 1 do
+        begin
+            remote_item := Tnc_sync_remote_item(remote_files.object_at(index));
+            rel_path := remote_item.relative_path;
+
+            if f_active_transfers.contains(rel_path) or
+                local_files.contains(rel_path) then
+            begin
+                continue;
+            end;
+
+            if f_state.try_get_object(rel_path, state_obj) and
+                (Tnc_sync_state_item(state_obj).content_hash =
+                remote_item.content_hash) then
+            begin
+                continue;
+            end;
+
+            if deleted_by_hash.try_get_value(remote_item.content_hash,
+                src_rel) and (src_rel <> '') and (src_rel <> rel_path) then
+            begin
+                if f_remote_move_targets.try_get_object(src_rel, target_obj) then
+                begin
+                    target_list := TStringList(target_obj);
+                end
+                else
+                begin
+                    target_list := TStringList.Create;
+                    target_list.CaseSensitive := true;
+                    f_remote_move_targets.put(src_rel, target_list);
+                end;
+
+                if target_list.IndexOf(rel_path) < 0 then
+                begin
+                    target_list.Add(rel_path);
+                end;
+            end;
+        end;
+    finally
+        deleted_by_hash.Free;
+    end;
+end;
+
+procedure Tnc_sync_engine.ensure_remote_parent_directories(
+    const relative_path : string; remote_directories : Tnc_string_map;
+    http_client : Tnc_http_client; var state_changed : Boolean;
+    force_check : Boolean);
+var
+    ancestor : string;
+    index : Integer;
+    response : Tnc_http_result;
+begin
+    for index := 1 to Length(relative_path) do
+    begin
+        if (relative_path[index] <> '/') or (index <= 1) then
+        begin
+            continue;
+        end;
+
+        ancestor := Copy(relative_path, 1, index - 1);
+
+        if ((not force_check) and f_directory_state.contains(ancestor)) or
+            (Assigned(remote_directories) and
+            remote_directories.contains(ancestor)) then
+        begin
+            state_changed := add_directory_state(ancestor) or state_changed;
+            continue;
+        end;
+
+        response := http_client.post_json(f_server_url +
+            '/api/v1/directories/create?path=' + EncodeURLElement(ancestor),
+            '{}', 30000);
+
+        if (not response.ok) and (response.status_code = 404) and
+            (not force_check) and (Pos('/', ancestor) > 0) then
+        begin
+            ensure_remote_parent_directories(ancestor, remote_directories,
+                http_client, state_changed, true);
+            response := http_client.post_json(f_server_url +
+                '/api/v1/directories/create?path=' + EncodeURLElement(ancestor),
+                '{}', 30000);
+        end;
+
+        if not response.ok then
+        begin
+            if (response.status_code = 401) or response.connection_failure then
+            begin
+                raise Tnc_sync_http_error.create(response);
+            end;
+
+            exit;
+        end;
+
+        if Assigned(remote_directories) then
+        begin
+            remote_directories.put(ancestor);
+        end;
+
+        state_changed := add_directory_state(ancestor) or state_changed;
+        f_failures.remove(ancestor);
+
+        if response.status_code = 201 then
+        begin
+            add_event(nc_sync_directory_uploaded, ancestor, '', 201);
+        end;
+    end;
+end;
+
+function Tnc_sync_engine.execute_remote_file_move(
+    const source_relative_path : string; target_item : TObject;
+    const verified_hash : string; http_client : Tnc_http_client;
+    remote_files : Tnc_string_map; remote_directories : Tnc_string_map;
+    var state_changed : Boolean) : Boolean;
+var
+    body : RawByteString;
+    current_modified : Int64;
+    current_size : Int64;
+    data : TJSONData;
+    item : Tnc_sync_file_item;
+    moved_remote : Tnc_sync_remote_item;
+    response : Tnc_http_result;
+    response_content : RawByteString;
+    response_hash : string;
+begin
+    result := false;
+    item := Tnc_sync_file_item(target_item);
+
+    if Terminated or (source_relative_path = '') or
+        (source_relative_path = item.relative_path) or
+        (local_delete_scope_status(source_relative_path) <> 2) or
+        (not remote_path_is_writable(item.relative_path)) or
+        file_is_filtered(item.relative_path, false) or
+        nc_path_exists(local_file_path(source_relative_path)) then
+    begin
+        exit;
+    end;
+
+    ensure_remote_parent_directories(item.relative_path, remote_directories,
+        http_client, state_changed);
+    body := RawByteString('source_path=' +
+        EncodeURLElement(source_relative_path) + '&target_path=' +
+        EncodeURLElement(item.relative_path));
+    response := http_client.post_form(f_server_url + '/api/v1/files/move',
+        body, verified_hash, 30000);
+
+    if not response.ok then
+    begin
+        if (response.status_code = 401) or response.connection_failure then
+        begin
+            raise Tnc_sync_http_error.create(response);
+        end;
+
+        exit;
+    end;
+
+    data := nil;
+    try
+        response_content := response.body;
+        SetCodePage(response_content, CP_UTF8, false);
+        data := GetJSON(UTF8String(response_content));
+
+        if (not (data is TJSONObject)) or
+            (not TJSONObject(data).Get('ok', false)) then
+        begin
+            raise Exception.Create(
+                'Server returned an invalid file move response.');
+        end;
+
+        response_hash := LowerCase(TJSONObject(data).Get('sha256', ''));
+
+        if response_hash <> LowerCase(verified_hash) then
+        begin
+            raise Exception.Create(
+                'Server returned an unexpected hash after moving file.');
+        end;
+    finally
+        data.Free;
+    end;
+
+    forget_baseline_file(source_relative_path);
+    set_shell_status(local_file_path(source_relative_path),
+        nc_shell_status_none);
+    f_rename_hints.remove(item.relative_path);
+
+    if get_current_file_info(item.file_path, current_size, current_modified) and
+        (current_size = item.size) and
+        (current_modified = item.modified) then
+    begin
+        set_state(item.relative_path, current_size, current_modified,
+            verified_hash);
+        set_shell_status(item.file_path, nc_shell_status_synced);
+        f_pending.remove(item.relative_path);
+        f_failures.remove(item.relative_path);
+        f_local_dirty.remove(item.relative_path);
+    end
+    else
+    begin
+        set_state(item.relative_path, item.size, item.modified,
+            verified_hash);
+        set_shell_status(item.file_path, nc_shell_status_uploading);
+        f_local_dirty.put(item.relative_path);
+    end;
+
+    if Assigned(remote_files) then
+    begin
+        remote_files.remove(source_relative_path);
+        moved_remote := Tnc_sync_remote_item.Create;
+        moved_remote.relative_path := item.relative_path;
+        moved_remote.size := item.size;
+        moved_remote.content_hash := verified_hash;
+        remote_files.put(item.relative_path, moved_remote);
+    end;
+
+    state_changed := true;
+    add_event(nc_sync_uploaded, item.relative_path,
+        'Moved from ' + source_relative_path, 200);
+    result := true;
+end;
+
+function nc_extract_rel_basename(const relative_path : string) : string;
+var
+    slash_pos : Integer;
+begin
+    slash_pos := LastDelimiter('/', relative_path);
+
+    if slash_pos > 0 then
+    begin
+        result := Copy(relative_path, slash_pos + 1, MaxInt);
+    end
+    else
+    begin
+        result := relative_path;
+    end;
+end;
+
+procedure Tnc_sync_engine.pair_local_moves_in_scan(local_files : Tnc_string_map;
+    remote_files : Tnc_string_map; remote_directories : Tnc_string_map;
+    http_client : Tnc_http_client; var state_changed : Boolean);
+var
+    best_index : Integer;
+    best_rank : Integer;
+    bucket : TStringList;
+    bucket_obj : TObject;
+    cand_index : Integer;
+    cand_path : string;
+    cand_rank : Integer;
+    cand_state : Tnc_sync_state_item;
+    dst_basename : string;
+    dst_hash : string;
+    dst_item : Tnc_sync_file_item;
+    hint_src : string;
+    index : Integer;
+    remote_obj : TObject;
+    size_buckets : Tnc_string_map;
+    size_key : string;
+    state_item : Tnc_sync_state_item;
+    state_obj : TObject;
+begin
+    if (not f_can_move_file) or (f_state.count = 0) or
+        (local_files.count = 0) then
+    begin
+        exit;
+    end;
+
+    size_buckets := Tnc_string_map.create(true);
+    try
+        for index := 0 to f_state.count - 1 do
+        begin
+            state_item := Tnc_sync_state_item(f_state.object_at(index));
+            cand_path := state_item.relative_path;
+
+            if local_files.contains(cand_path) or
+                f_active_transfers.contains(cand_path) or
+                (local_delete_scope_status(cand_path) <> 2) or
+                (not remote_files.try_get_object(cand_path, remote_obj)) or
+                (Tnc_sync_remote_item(remote_obj).content_hash <>
+                state_item.content_hash) then
+            begin
+                continue;
+            end;
+
+            size_key := IntToStr(state_item.size);
+
+            if size_buckets.try_get_object(size_key, bucket_obj) then
+            begin
+                bucket := TStringList(bucket_obj);
+            end
+            else
+            begin
+                bucket := TStringList.Create;
+                bucket.CaseSensitive := true;
+                size_buckets.put(size_key, bucket);
+            end;
+
+            bucket.Add(cand_path);
+        end;
+
+        if size_buckets.count = 0 then
+        begin
+            exit;
+        end;
+
+        for index := 0 to local_files.count - 1 do
+        begin
+            if Terminated then
+            begin
+                exit;
+            end;
+
+            dst_item := Tnc_sync_file_item(local_files.object_at(index));
+
+            if f_state.contains(dst_item.relative_path) or
+                remote_files.contains(dst_item.relative_path) or
+                f_active_transfers.contains(dst_item.relative_path) or
+                (not remote_path_is_writable(dst_item.relative_path)) then
+            begin
+                continue;
+            end;
+
+            size_key := IntToStr(dst_item.size);
+
+            if (not size_buckets.try_get_object(size_key, bucket_obj)) or
+                (TStringList(bucket_obj).Count = 0) then
+            begin
+                continue;
+            end;
+
+            if not nc_file_free_of_writers(dst_item.file_path) then
+            begin
+                continue;
+            end;
+
+            dst_hash := cached_local_hash(dst_item.relative_path,
+                dst_item.file_path, dst_item.size, dst_item.modified);
+            bucket := TStringList(bucket_obj);
+            hint_src := resolve_rename_hint(dst_item.relative_path);
+            dst_basename := nc_extract_rel_basename(dst_item.relative_path);
+            best_index := -1;
+            best_rank := 0;
+
+            for cand_index := 0 to bucket.Count - 1 do
+            begin
+                cand_path := bucket[cand_index];
+
+                if not f_state.try_get_object(cand_path, state_obj) then
+                begin
+                    continue;
+                end;
+
+                cand_state := Tnc_sync_state_item(state_obj);
+
+                if cand_state.content_hash <> dst_hash then
+                begin
+                    continue;
+                end;
+
+                if (hint_src <> '') and (cand_path = hint_src) then
+                begin
+                    cand_rank := 3;
+                end
+                else if nc_extract_rel_basename(cand_path) = dst_basename then
+                begin
+                    cand_rank := 2;
+                end
+                else
+                begin
+                    cand_rank := 1;
+                end;
+
+                if cand_rank > best_rank then
+                begin
+                    best_rank := cand_rank;
+                    best_index := cand_index;
+
+                    if best_rank = 3 then
+                    begin
+                        break;
+                    end;
+                end;
+            end;
+
+            if best_index >= 0 then
+            begin
+                cand_path := bucket[best_index];
+
+                if execute_remote_file_move(cand_path, dst_item, dst_hash,
+                    http_client, remote_files, remote_directories,
+                    state_changed) then
+                begin
+                    bucket.Delete(best_index);
+                end;
+            end;
+        end;
+    finally
+        f_rename_hints.clear;
+        size_buckets.Free;
+    end;
+end;
+
+function Tnc_sync_engine.try_pair_local_move_from_missing(target_item : TObject;
+    http_client : Tnc_http_client; remote_directories : Tnc_string_map;
+    var state_changed : Boolean) : Boolean;
+var
+    best_path : string;
+    best_rank : Integer;
+    cand_path : string;
+    cand_rank : Integer;
+    cand_state : Tnc_sync_state_item;
+    dst_basename : string;
+    dst_hash : string;
+    has_size_match : Boolean;
+    hint_src : string;
+    index : Integer;
+    item : Tnc_sync_file_item;
+    missing_item : Tnc_sync_missing_item;
+    state_obj : TObject;
+begin
+    result := false;
+    item := Tnc_sync_file_item(target_item);
+
+    if (not f_can_move_file) or (f_missing_files.count = 0) or
+        f_state.contains(item.relative_path) or
+        (not remote_path_is_writable(item.relative_path)) then
+    begin
+        exit;
+    end;
+
+    has_size_match := false;
+
+    for index := 0 to f_missing_files.count - 1 do
+    begin
+        cand_path := f_missing_files.key_at(index);
+        missing_item := Tnc_sync_missing_item(f_missing_files.object_at(index));
+
+        if missing_item.restore_local or
+            (not f_state.try_get_object(cand_path, state_obj)) then
+        begin
+            continue;
+        end;
+
+        if Tnc_sync_state_item(state_obj).size = item.size then
+        begin
+            has_size_match := true;
+            break;
+        end;
+    end;
+
+    if not has_size_match then
+    begin
+        exit;
+    end;
+
+    dst_hash := cached_local_hash(item.relative_path, item.file_path,
+        item.size, item.modified);
+    hint_src := resolve_rename_hint(item.relative_path);
+    dst_basename := nc_extract_rel_basename(item.relative_path);
+    best_path := '';
+    best_rank := 0;
+
+    for index := 0 to f_missing_files.count - 1 do
+    begin
+        cand_path := f_missing_files.key_at(index);
+        missing_item := Tnc_sync_missing_item(f_missing_files.object_at(index));
+
+        if missing_item.restore_local or
+            (not f_state.try_get_object(cand_path, state_obj)) then
+        begin
+            continue;
+        end;
+
+        cand_state := Tnc_sync_state_item(state_obj);
+
+        if (cand_state.size <> item.size) or
+            (cand_state.content_hash <> dst_hash) or
+            (local_delete_scope_status(cand_path) <> 2) then
+        begin
+            continue;
+        end;
+
+        if (hint_src <> '') and (cand_path = hint_src) then
+        begin
+            cand_rank := 3;
+        end
+        else if nc_extract_rel_basename(cand_path) = dst_basename then
+        begin
+            cand_rank := 2;
+        end
+        else
+        begin
+            cand_rank := 1;
+        end;
+
+        if cand_rank > best_rank then
+        begin
+            best_rank := cand_rank;
+            best_path := cand_path;
+
+            if best_rank = 3 then
+            begin
+                break;
+            end;
+        end;
+    end;
+
+    if best_path <> '' then
+    begin
+        result := execute_remote_file_move(best_path, item, dst_hash,
+            http_client, nil, remote_directories, state_changed);
+    end;
+end;
+
+function Tnc_sync_engine.has_pending_move_partner_for_missing : Boolean;
+var
+    colon_pos : Integer;
+    index : Integer;
+    missing_sizes : Tnc_string_map;
+    now_tick : QWord;
+    pending_item : Tnc_sync_pending_item;
+    pending_path : string;
+    size_part : string;
+    state_obj : TObject;
+begin
+    result := false;
+
+    if (not f_can_move_file) or (f_missing_files.count = 0) or
+        (f_pending.count = 0) then
+    begin
+        exit;
+    end;
+
+    now_tick := GetTickCount64;
+    missing_sizes := Tnc_string_map.create(false);
+    try
+        for index := 0 to f_missing_files.count - 1 do
+        begin
+            if f_state.try_get_object(f_missing_files.key_at(index),
+                state_obj) then
+            begin
+                missing_sizes.put(
+                    IntToStr(Tnc_sync_state_item(state_obj).size));
+            end;
+        end;
+
+        if missing_sizes.count = 0 then
+        begin
+            exit;
+        end;
+
+        for index := 0 to f_pending.count - 1 do
+        begin
+            pending_path := f_pending.key_at(index);
+
+            if f_state.contains(pending_path) then
+            begin
+                continue;
+            end;
+
+            pending_item := Tnc_sync_pending_item(f_pending.object_at(index));
+
+            if (pending_item.changed_at <> 0) and
+                (now_tick - pending_item.changed_at > 10000) then
+            begin
+                continue;
+            end;
+
+            colon_pos := Pos(':', pending_item.signature);
+
+            if colon_pos > 1 then
+            begin
+                size_part := Copy(pending_item.signature, 1, colon_pos - 1);
+
+                if missing_sizes.contains(size_part) then
+                begin
+                    result := true;
+                    exit;
+                end;
+            end;
+        end;
+    finally
+        missing_sizes.Free;
+    end;
 end;
 
 function Tnc_sync_engine.local_case_variant_exists(
@@ -5984,8 +7294,10 @@ begin
             exit;
         end;
 
-        if (unapproved_total > unapproved_mature) and
-            (now_tick - f_last_missing_added_at < QWord(f_missing_file_ms)) then
+        if ((unapproved_total > unapproved_mature) and
+            (now_tick - f_last_missing_added_at <
+            QWord(f_missing_file_ms))) or
+            has_pending_move_partner_for_missing then
         begin
             if state_changed then
             begin
@@ -6050,11 +7362,40 @@ begin
     end;
 end;
 
+procedure nc_sort_paths_shallow_first(list : TStringList);
+var
+    i : Integer;
+    j : Integer;
+    tmp : string;
+begin
+    for i := 0 to list.Count - 2 do
+    begin
+        for j := i + 1 to list.Count - 1 do
+        begin
+            if (nc_path_slash_count(list[j]) < nc_path_slash_count(list[i])) or
+                ((nc_path_slash_count(list[j]) =
+                nc_path_slash_count(list[i])) and
+                (CompareStr(list[j], list[i]) < 0)) then
+            begin
+                tmp := list[i];
+                list[i] := list[j];
+                list[j] := tmp;
+            end;
+        end;
+    end;
+end;
+
 procedure Tnc_sync_engine.process_local_changes(
     http_client : Tnc_http_client);
 var
+    child_dirs : Tnc_string_map;
+    child_files : Tnc_string_map;
+    child_index : Integer;
+    child_rel : string;
+    dir_list : TStringList;
     dirty_paths : array of string;
     file_item : Tnc_sync_file_item;
+    file_paths : TStringList;
     index : Integer;
     missing_prefixes : Tnc_string_map;
     modified : Int64;
@@ -6062,6 +7403,8 @@ var
     remote_directories : Tnc_string_map;
     remote_files : Tnc_string_map;
     scope_status : Integer;
+    seen_dirs : Tnc_string_map;
+    seen_files : Tnc_string_map;
     size : Int64;
     state_changed : Boolean;
     target_path : string;
@@ -6074,6 +7417,10 @@ begin
     remote_files := Tnc_string_map.create(true);
     remote_directories := Tnc_string_map.create(false);
     missing_prefixes := Tnc_string_map.create(false);
+    seen_dirs := Tnc_string_map.create(false);
+    seen_files := Tnc_string_map.create(false);
+    dir_list := TStringList.Create;
+    file_paths := TStringList.Create;
     dirty_paths := nil;
     SetLength(dirty_paths, f_local_dirty.count);
 
@@ -6084,19 +7431,22 @@ begin
 
     state_changed := false;
     try
+        { Pass 1: record missing files/prefixes and expand newly-appeared
+          directories before processing files so folder renames see both old
+          missing paths and all nested new files in the same pass. }
         for index := 0 to Length(dirty_paths) - 1 do
         begin
             relative_path := dirty_paths[index];
 
-            if file_is_filtered(relative_path, false) or
-                f_active_transfers.contains(relative_path) then
+            if file_is_filtered(relative_path, false) then
             begin
-                if file_is_filtered(relative_path, false) then
-                begin
-                    clear_missing_local_file(relative_path);
-                    f_local_dirty.remove(relative_path);
-                end;
+                clear_missing_local_file(relative_path);
+                f_local_dirty.remove(relative_path);
+                continue;
+            end;
 
+            if f_active_transfers.contains(relative_path) then
+            begin
                 continue;
             end;
 
@@ -6104,22 +7454,9 @@ begin
 
             if get_current_file_info(target_path, size, modified) then
             begin
-                clear_missing_local_file(relative_path);
-                file_item := Tnc_sync_file_item.Create;
-                file_item.file_path := target_path;
-                file_item.relative_path := relative_path;
-                file_item.size := size;
-                file_item.modified := modified;
-                try
-                    process_file(file_item);
-                finally
-                    file_item.Free;
-                end;
-
-                if f_active_transfers.contains(relative_path) or
-                    local_path_is_current(relative_path) then
+                if seen_files.add_if_absent(relative_path) then
                 begin
-                    f_local_dirty.remove(relative_path);
+                    file_paths.Add(relative_path);
                 end;
             end
             else if DirectoryExists(target_path) and
@@ -6130,8 +7467,46 @@ begin
 
                 if not file_is_filtered(relative_path, true) then
                 begin
-                    process_directory(relative_path, remote_files,
-                        remote_directories, http_client, state_changed);
+                    if seen_dirs.add_if_absent(relative_path) then
+                    begin
+                        dir_list.Add(relative_path);
+                    end;
+
+                    if not f_directory_state.contains(relative_path) then
+                    begin
+                        child_files := Tnc_string_map.create(true);
+                        child_dirs := Tnc_string_map.create(false);
+                        try
+                            collect_files(target_path, relative_path,
+                                child_files, child_dirs);
+
+                            for child_index := 0 to child_dirs.count - 1 do
+                            begin
+                                child_rel := canonical_path(
+                                    child_dirs.key_at(child_index));
+
+                                if seen_dirs.add_if_absent(child_rel) then
+                                begin
+                                    dir_list.Add(child_rel);
+                                end;
+                            end;
+
+                            for child_index := 0 to child_files.count - 1 do
+                            begin
+                                child_rel := canonical_path(
+                                    child_files.key_at(child_index));
+                                f_local_dirty.put(child_rel);
+
+                                if seen_files.add_if_absent(child_rel) then
+                                begin
+                                    file_paths.Add(child_rel);
+                                end;
+                            end;
+                        finally
+                            child_dirs.Free;
+                            child_files.Free;
+                        end;
+                    end;
                 end;
 
                 f_local_dirty.remove(relative_path);
@@ -6185,22 +7560,363 @@ begin
                 state_changed);
         end;
 
+        if dir_list.Count > 1 then
+        begin
+            nc_sort_paths_shallow_first(dir_list);
+        end;
+
+        for index := 0 to dir_list.Count - 1 do
+        begin
+            if Terminated then
+            begin
+                break;
+            end;
+
+            process_directory(dir_list[index], remote_files,
+                remote_directories, http_client, state_changed);
+        end;
+
+        for index := 0 to file_paths.Count - 1 do
+        begin
+            if Terminated then
+            begin
+                break;
+            end;
+
+            relative_path := file_paths[index];
+
+            if file_is_filtered(relative_path, false) or
+                f_active_transfers.contains(relative_path) then
+            begin
+                continue;
+            end;
+
+            target_path := local_file_path(relative_path);
+
+            if get_current_file_info(target_path, size, modified) then
+            begin
+                clear_missing_local_file(relative_path);
+                file_item := Tnc_sync_file_item.Create;
+                file_item.file_path := target_path;
+                file_item.relative_path := relative_path;
+                file_item.size := size;
+                file_item.modified := modified;
+                try
+                    process_file(file_item, http_client, remote_directories);
+                finally
+                    file_item.Free;
+                end;
+
+                if f_active_transfers.contains(relative_path) or
+                    local_path_is_current(relative_path) then
+                begin
+                    f_local_dirty.remove(relative_path);
+                end;
+            end;
+        end;
+
         if state_changed then
         begin
             save_state;
         end;
     finally
+        file_paths.Free;
+        dir_list.Free;
+        seen_files.Free;
+        seen_dirs.Free;
         missing_prefixes.Free;
         remote_directories.Free;
         remote_files.Free;
     end;
 end;
 
+function nc_local_directory_is_empty(const dir_path : string) : Boolean;
+var
+    search_rec : TSearchRec;
+begin
+    result := true;
+
+    if FindFirst(IncludeTrailingPathDelimiter(dir_path) + '*',
+        faAnyFile, search_rec) = 0 then
+    begin
+        try
+            repeat
+                if (search_rec.Name <> '.') and (search_rec.Name <> '..') then
+                begin
+                    result := false;
+                    break;
+                end;
+            until FindNext(search_rec) <> 0;
+        finally
+            FindClose(search_rec);
+        end;
+    end;
+end;
+
+function Tnc_sync_engine.has_pending_remote_work_under_prefix(
+    const dir_prefix : string) : Boolean;
+var
+    index : Integer;
+    prefix_slash : string;
+begin
+    result := false;
+    prefix_slash := dir_prefix + '/';
+
+    for index := 0 to f_active_transfers.count - 1 do
+    begin
+        if Copy(f_active_transfers.key_at(index), 1, Length(prefix_slash)) =
+            prefix_slash then
+        begin
+            result := true;
+            exit;
+        end;
+    end;
+
+    for index := 0 to f_deferred_remote_changes.count - 1 do
+    begin
+        if Copy(f_deferred_remote_changes.key_at(index), 1,
+            Length(prefix_slash)) = prefix_slash then
+        begin
+            result := true;
+            exit;
+        end;
+    end;
+
+    for index := 0 to f_deferred_remote_dir_deletes.count - 1 do
+    begin
+        if Copy(f_deferred_remote_dir_deletes.key_at(index), 1,
+            Length(prefix_slash)) = prefix_slash then
+        begin
+            result := true;
+            exit;
+        end;
+    end;
+end;
+
+procedure Tnc_sync_engine.fetch_remote_directory_tombstones(
+    http_client : Tnc_http_client; tombstones : Tnc_string_map);
+var
+    after_cursor : string;
+    arr : TJSONArray;
+    data : TJSONData;
+    entry_obj : TJSONObject;
+    has_more : Boolean;
+    index : Integer;
+    msg : string;
+    norm_path : string;
+    page_guard : Integer;
+    response : Tnc_http_result;
+    response_content : RawByteString;
+    url : string;
+begin
+    tombstones.clear;
+
+    if not f_has_tombstones then
+    begin
+        exit;
+    end;
+
+    after_cursor := '';
+    page_guard := 0;
+
+    repeat
+        Inc(page_guard);
+        url := f_server_url + '/api/v1/tombstones?limit=1000';
+
+        if after_cursor <> '' then
+        begin
+            url := url + '&after=' + EncodeURLElement(after_cursor);
+        end;
+
+        response := http_client.get_text(url, 30000);
+
+        if not response.ok then
+        begin
+            if (response.status_code = 401) or response.connection_failure then
+            begin
+                raise Tnc_sync_http_error.create(response);
+            end;
+
+            exit;
+        end;
+
+        data := nil;
+        has_more := false;
+        try
+            response_content := response.body;
+            SetCodePage(response_content, CP_UTF8, false);
+            data := GetJSON(UTF8String(response_content));
+
+            if not (data is TJSONObject) or
+                (not TJSONObject(data).Get('ok', false)) or
+                (not (TJSONObject(data).Find('tombstones') is TJSONArray)) then
+            begin
+                exit;
+            end;
+
+            arr := TJSONArray(TJSONObject(data).Find('tombstones'));
+
+            for index := 0 to arr.Count - 1 do
+            begin
+                if arr[index] is TJSONObject then
+                begin
+                    entry_obj := TJSONObject(arr[index]);
+
+                    if (entry_obj.Get('entry_type', '') = 'directory') and
+                        (nc_check_relative_path(entry_obj.Get('path', ''),
+                        norm_path, msg) = nc_path_ok) then
+                    begin
+                        tombstones.put(norm_path);
+                    end;
+                end;
+            end;
+
+            has_more := TJSONObject(data).Get('has_more', false);
+            after_cursor := TJSONObject(data).Get('next_after', '');
+
+            if has_more and ((after_cursor = '') or (arr.Count = 0)) then
+            begin
+                has_more := false;
+            end;
+        finally
+            data.Free;
+        end;
+    until (not has_more) or (page_guard >= 500);
+end;
+
+procedure Tnc_sync_engine.process_remote_directory_deletions(
+    remote_directories : Tnc_string_map; local_directories : Tnc_string_map;
+    read_roots : TStrings; sync_scope_known : Boolean;
+    http_client : Tnc_http_client; var state_changed : Boolean);
+var
+    candidates : TStringList;
+    confirmed_deleted : Boolean;
+    dir_path : string;
+    dir_tombstones : Tnc_string_map;
+    index : Integer;
+    local_exists : Boolean;
+    response : Tnc_http_result;
+    target_path : string;
+begin
+    if (not sync_scope_known) or (f_directory_state.count = 0) then
+    begin
+        exit;
+    end;
+
+    candidates := TStringList.Create;
+    dir_tombstones := Tnc_string_map.create(false);
+    try
+        candidates.CaseSensitive := true;
+
+        for index := 0 to f_directory_state.count - 1 do
+        begin
+            dir_path := f_directory_state.key_at(index);
+
+            if (not file_is_filtered(dir_path, true)) and
+                (not remote_directories.contains(dir_path)) and
+                remote_path_is_readable(dir_path, read_roots) then
+            begin
+                candidates.Add(dir_path);
+            end;
+        end;
+
+        if candidates.Count = 0 then
+        begin
+            exit;
+        end;
+
+        if candidates.Count > 1 then
+        begin
+            candidates.CustomSort(@nc_compare_paths_deepest_first);
+        end;
+
+        if f_has_tombstones and (candidates.Count >= 2) then
+        begin
+            fetch_remote_directory_tombstones(http_client, dir_tombstones);
+        end;
+
+        for index := 0 to candidates.Count - 1 do
+        begin
+            if Terminated then
+            begin
+                exit;
+            end;
+
+            if (index and $3ff) = 0 then
+            begin
+                touch_shell_status;
+            end;
+
+            dir_path := candidates[index];
+            target_path := local_file_path(dir_path);
+            local_exists := DirectoryExists(target_path) and
+                (not nc_path_is_link(target_path));
+
+            if local_exists and (not nc_local_directory_is_empty(target_path)) then
+            begin
+                continue;
+            end;
+
+            confirmed_deleted := dir_tombstones.contains(dir_path);
+
+            if not confirmed_deleted then
+            begin
+                response := http_client.get_text(f_server_url +
+                    '/api/v1/directories/entries?path=' +
+                    EncodeURLElement(dir_path) + '&limit=1', 30000);
+
+                if response.ok then
+                begin
+                    remote_directories.put(dir_path);
+                    continue;
+                end;
+
+                if response.status_code <> 404 then
+                begin
+                    if (response.status_code = 401) or
+                        response.connection_failure then
+                    begin
+                        raise Tnc_sync_http_error.create(response);
+                    end;
+
+                    add_event(nc_sync_error, dir_path,
+                        'Unable to confirm remote directory deletion: ' +
+                        response.error_message, response.status_code);
+                    continue;
+                end;
+            end;
+
+            if local_exists then
+            begin
+                if not RemoveDir(target_path) then
+                begin
+                    continue;
+                end;
+
+                f_verified_link_free_dirs.remove(
+                    ExcludeTrailingPathDelimiter(target_path));
+                add_event(nc_sync_deleted, dir_path, '', 200);
+            end;
+
+            f_deferred_remote_dir_deletes.remove(dir_path);
+            clear_missing_local_directory(dir_path);
+            f_directory_state.remove(dir_path);
+            forget_case_path(dir_path);
+            local_directories.remove(dir_path);
+            state_changed := true;
+        end;
+    finally
+        dir_tombstones.Free;
+        candidates.Free;
+    end;
+end;
+
 procedure Tnc_sync_engine.process_remote_change_directory(
     relative_path : string; action : string);
 var
+    ancestor : string;
     in_state : Boolean;
-    search_rec : TSearchRec;
+    slash_pos : Integer;
     target_path : string;
 begin
     if file_is_filtered(relative_path, true) then
@@ -6213,6 +7929,17 @@ begin
 
     if action = 'upsert' then
     begin
+        f_deferred_remote_dir_deletes.remove(relative_path);
+        ancestor := relative_path;
+        slash_pos := LastDelimiter('/', ancestor);
+
+        while slash_pos > 0 do
+        begin
+            ancestor := Copy(ancestor, 1, slash_pos - 1);
+            f_deferred_remote_dir_deletes.remove(ancestor);
+            slash_pos := LastDelimiter('/', ancestor);
+        end;
+
         if in_state and (not nc_path_exists(target_path)) and
             (local_directory_delete_scope_status(relative_path) = 2) then
         begin
@@ -6251,25 +7978,16 @@ begin
 
     if in_state then
     begin
+        if has_pending_remote_work_under_prefix(relative_path) then
+        begin
+            f_deferred_remote_dir_deletes.put(relative_path);
+            exit;
+        end;
+
         if DirectoryExists(target_path) then
         begin
-            if FindFirst(IncludeTrailingPathDelimiter(target_path) + '*',
-                faAnyFile, search_rec) = 0 then
-            begin
-                try
-                    repeat
-                        if (search_rec.Name <> '.') and
-                            (search_rec.Name <> '..') then
-                        begin
-                            exit;
-                        end;
-                    until FindNext(search_rec) <> 0;
-                finally
-                    FindClose(search_rec);
-                end;
-            end;
-
-            if not RemoveDir(target_path) then
+            if (not nc_local_directory_is_empty(target_path)) or
+                (not RemoveDir(target_path)) then
             begin
                 exit;
             end;
@@ -6278,6 +7996,7 @@ begin
                 ExcludeTrailingPathDelimiter(target_path));
         end;
 
+        f_deferred_remote_dir_deletes.remove(relative_path);
         clear_missing_local_directory(relative_path);
         f_directory_state.remove(relative_path);
         forget_case_path(relative_path);
@@ -6389,10 +8108,14 @@ begin
 
             nc_sync_action_delete_local:
             begin
-                if not SysUtils.DeleteFile(target_path) then
+                if not stage_deleted_file_for_remote_move(relative_path,
+                    target_path, state_item.content_hash) then
                 begin
-                    raise Exception.Create(
-                        'Unable to delete the local file after remote deletion.');
+                    if not SysUtils.DeleteFile(target_path) then
+                    begin
+                        raise Exception.Create(
+                            'Unable to delete the local file after remote deletion.');
+                    end;
                 end;
             end;
 
@@ -6557,8 +8280,11 @@ end;
 procedure Tnc_sync_engine.process_deferred_remote_changes(
     http_client : Tnc_http_client);
 var
+    dir_list : TStringList;
+    dir_path : string;
     index : Integer;
     relative_path : string;
+    response : Tnc_http_result;
 begin
     for index := f_deferred_remote_changes.count - 1 downto 0 do
     begin
@@ -6577,6 +8303,50 @@ begin
             http_client) then
         begin
             f_deferred_remote_changes.delete_at(index);
+        end;
+    end;
+
+    if f_deferred_remote_dir_deletes.count > 0 then
+    begin
+        dir_list := TStringList.Create;
+        try
+            dir_list.CaseSensitive := true;
+
+            for index := 0 to f_deferred_remote_dir_deletes.count - 1 do
+            begin
+                dir_list.Add(f_deferred_remote_dir_deletes.key_at(index));
+            end;
+
+            if dir_list.Count > 1 then
+            begin
+                dir_list.CustomSort(@nc_compare_paths_deepest_first);
+            end;
+
+            for index := 0 to dir_list.Count - 1 do
+            begin
+                dir_path := dir_list[index];
+
+                if has_pending_remote_work_under_prefix(dir_path) then
+                begin
+                    continue;
+                end;
+
+                f_deferred_remote_dir_deletes.remove(dir_path);
+
+                if f_directory_state.contains(dir_path) then
+                begin
+                    response := http_client.get_text(f_server_url +
+                        '/api/v1/directories/entries?path=' +
+                        EncodeURLElement(dir_path) + '&limit=1', 30000);
+
+                    if response.status_code = 404 then
+                    begin
+                        process_remote_change_directory(dir_path, 'delete');
+                    end;
+                end;
+            end;
+        finally
+            dir_list.Free;
         end;
     end;
 end;
@@ -6687,6 +8457,7 @@ begin
                   since the last snapshot are not in the log, so a snapshot
                   always follows, rate-limited by the main loop. An
                   unhealthy journal answers every poll this way. }
+                f_remote_move_targets.clear;
                 f_remote_cursor := cursor;
                 f_reset_scan_pending := true;
                 save_state;
@@ -6695,6 +8466,7 @@ begin
             end;
 
             changes := TJSONArray(TJSONObject(data).Find('changes'));
+            prepare_remote_move_targets_for_changes(changes);
 
             for index := 0 to changes.Count - 1 do
             begin
@@ -6800,6 +8572,7 @@ begin
                 end;
             end;
 
+            f_remote_move_targets.clear;
             f_remote_cursor := cursor;
 
             if f_remote_cursor <> previous_cursor then
@@ -6845,8 +8618,15 @@ begin
             sync_scope_known);
         rebuild_case_paths(remote_files, remote_directories, skipped_remote);
         canonicalize_local_lists(files, directories);
+        pair_local_moves_in_scan(files, remote_files, remote_directories,
+            http_client, state_changed);
+        prepare_remote_move_targets_for_scan(remote_files, files, read_roots,
+            sync_scope_known);
         process_remote_deletions(remote_files, files, read_roots,
             sync_scope_known, http_client, state_changed);
+        f_remote_move_targets.clear;
+        process_remote_directory_deletions(remote_directories, directories,
+            read_roots, sync_scope_known, http_client, state_changed);
 
         for index := 0 to remote_directories.count - 1 do
         begin
@@ -7592,6 +9372,12 @@ begin
                             nc_sync_full_reconcile_interval_ms) then
                         begin
                             run_scheduled_scan(http_client);
+                        end;
+
+                        if (f_deferred_remote_changes.count > 0) or
+                            (f_deferred_remote_dir_deletes.count > 0) then
+                        begin
+                            process_deferred_remote_changes(http_client);
                         end;
 
                         if (f_last_remote_poll = 0) or

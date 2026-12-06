@@ -2026,6 +2026,21 @@ begin
                 f_sync_refresh_pending := true;
             end;
 
+            nc_sync_conflict_copy:
+            begin
+                set_sync_status(nc_sync_ui_running);
+                append_activity(ui_text(
+                    'Saved local conflict copy: ',
+                    '已保留本地冲突副本：') + sync_event.message);
+                show_tray_notification('sync-conflict-copy',
+                    ui_text('Conflict copy saved',
+                        '已保留冲突副本'),
+                    ui_text('Both versions were kept; local copy saved as: ',
+                        '双方修改均已保留，本地副本已另存为：') +
+                    sync_event.message, bfInfo);
+                f_sync_refresh_pending := true;
+            end;
+
             nc_sync_mass_delete_prompt:
             begin
                 set_sync_status(nc_sync_ui_paused);

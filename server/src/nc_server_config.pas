@@ -31,6 +31,7 @@ type
         f_max_list_entries : Integer;
         f_default_version_count : Integer;
         f_upload_session_retention_days : Integer;
+        f_tombstone_retention_days : Integer;
         function resolve_path(config_dir : string; value : string) : string;
         procedure validate;
     public
@@ -73,6 +74,9 @@ type
         property upload_session_retention_days : Integer
             read f_upload_session_retention_days
             write f_upload_session_retention_days;
+        property tombstone_retention_days : Integer
+            read f_tombstone_retention_days
+            write f_tombstone_retention_days;
     end;
 
 implementation
@@ -116,6 +120,7 @@ begin
     f_max_list_entries := 500000;
     f_default_version_count := 8;
     f_upload_session_retention_days := 7;
+    f_tombstone_retention_days := 30;
 end;
 
 function Tnc_server_config.resolve_path(config_dir : string; value : string) : string;
@@ -287,6 +292,13 @@ begin
             'upload_session_retention_days must be between 1 and 365.');
     end;
 
+    if (f_tombstone_retention_days < 1) or
+        (f_tombstone_retention_days > 3650) then
+    begin
+        nc_raise_error(nc_error_config_invalid,
+            'tombstone_retention_days must be between 1 and 3650.');
+    end;
+
     if (f_password_iterations < 10000) or
         (f_password_iterations > 10000000) then
     begin
@@ -394,6 +406,9 @@ begin
             'upload_session_retention_days', ini_file.ReadInteger('limits',
             'upload_session_retention_days',
             f_upload_session_retention_days));
+        f_tombstone_retention_days := ini_file.ReadInteger('storage',
+            'tombstone_retention_days', ini_file.ReadInteger('limits',
+            'tombstone_retention_days', f_tombstone_retention_days));
         f_log_file := resolve_path(config_dir,
             ini_file.ReadString('logging', 'log_file', f_log_file));
         f_web_language := ini_file.ReadString('web', 'language', f_web_language);
@@ -464,6 +479,8 @@ begin
         ini_file.WriteInteger('storage', 'default_version_count', f_default_version_count);
         ini_file.WriteInteger('storage', 'upload_session_retention_days',
             f_upload_session_retention_days);
+        ini_file.WriteInteger('storage', 'tombstone_retention_days',
+            f_tombstone_retention_days);
         ini_file.WriteString('logging', 'log_file', f_log_file);
         ini_file.WriteString('web', 'language', f_web_language);
         ini_file.WriteString('security', 'admin_username',

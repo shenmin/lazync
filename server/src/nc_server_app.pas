@@ -14,6 +14,7 @@ uses
     nc_logger,
     nc_server_auth,
     nc_server_config,
+    nc_tombstone_store,
     nc_upload_manager;
 
 type
@@ -151,6 +152,10 @@ type
         procedure handle_path_validate(var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse; request_id : string);
         procedure handle_changes(var request : TFPHTTPConnectionRequest;
+            var response : TFPHTTPConnectionResponse; request_id : string;
+            const context : Tnc_auth_context);
+        procedure handle_tombstones_list(
+            var request : TFPHTTPConnectionRequest;
             var response : TFPHTTPConnectionResponse; request_id : string;
             const context : Tnc_auth_context);
         procedure handle_files_list(var request : TFPHTTPConnectionRequest;
@@ -796,6 +801,65 @@ begin
     end;
 end;
 
+function nc_query_int64(var request : TFPHTTPConnectionRequest; name : string;
+    default_value : Int64; min_value : Int64; max_value : Int64) : Int64;
+var
+    raw_value : string;
+begin
+    raw_value := Trim(request.QueryFields.Values[name]);
+
+    if raw_value = '' then
+    begin
+        result := default_value;
+        exit;
+    end;
+
+    if (not TryStrToInt64(raw_value, result)) or (result < min_value) or
+        (result > max_value) then
+    begin
+        nc_raise_error(nc_error_bad_request, 'Invalid query parameter: ' + name, 400);
+    end;
+end;
+
+type
+    Tnc_request_auth_guard = class
+    private
+        f_context : Tnc_auth_context;
+    public
+        constructor create(const context : Tnc_auth_context);
+        procedure require_write(const relative_path : string);
+        function filter_tombstone(
+            const entry : Tnc_tombstone_entry) : Boolean;
+    end;
+
+constructor Tnc_request_auth_guard.create(const context : Tnc_auth_context);
+begin
+    inherited Create;
+    f_context := context;
+end;
+
+procedure Tnc_request_auth_guard.require_write(const relative_path : string);
+begin
+    if not nc_auth_path_allowed(f_context, relative_path, true) then
+    begin
+        nc_raise_error(nc_error_forbidden,
+            'Your account does not have access to this path.', 403);
+    end;
+end;
+
+function Tnc_request_auth_guard.filter_tombstone(
+    const entry : Tnc_tombstone_entry) : Boolean;
+begin
+    if entry.kind = nc_tombstone_directory then
+    begin
+        result := nc_auth_path_visible(f_context, entry.relative_path);
+    end
+    else
+    begin
+        result := nc_auth_path_allowed(f_context, entry.relative_path, false);
+    end;
+end;
+
 function nc_strip_etag(value : string) : string;
 begin
     result := Trim(value);
@@ -817,10 +881,13 @@ function nc_create_capabilities_json : TJSONArray;
 begin
     result := TJSONArray.Create;
     result.Add('conditional_file_delete');
+    result.Add('conditional_file_move');
     result.Add('empty_directory_delete');
+    result.Add('recursive_directory_delete');
     result.Add('change_file_metadata');
     result.Add('file_list_write_roots');
     result.Add('trash_restore');
+    result.Add('tombstones');
     result.Add('upload_maintenance');
 end;
 
@@ -1874,6 +1941,23 @@ begin
     f_ready_notifier := nil;
     f_stop_query := nil;
     f_login_csrf_token := nc_new_csrf_token;
+
+    if config.max_connections * 2 > 128 then
+    begin
+        if config.max_connections * 2 > 1024 then
+        begin
+            QueueSize := 1024;
+        end
+        else
+        begin
+            QueueSize := Word(config.max_connections * 2);
+        end;
+    end
+    else
+    begin
+        QueueSize := 128;
+    end;
+
     OnAllowConnect := @allow_connection;
 end;
 
@@ -3035,6 +3119,13 @@ begin
                 change_item.Add('file_id', events[index].file_id);
             end;
 
+            if (events[index].source_path <> '') and
+                nc_auth_path_allowed(context, events[index].source_path,
+                false) then
+            begin
+                change_item.Add('source_path', events[index].source_path);
+            end;
+
             changes_json.Add(change_item);
         end;
 
@@ -3049,6 +3140,104 @@ begin
     finally
         changes_json.Free;
         json.Free;
+    end;
+end;
+
+procedure Tnc_http_server.handle_tombstones_list(
+    var request : TFPHTTPConnectionRequest;
+    var response : TFPHTTPConnectionResponse; request_id : string;
+    const context : Tnc_auth_context);
+var
+    after_path : string;
+    entries : Tnc_tombstone_entries;
+    guard : Tnc_request_auth_guard;
+    has_more : Boolean;
+    index : Integer;
+    item_json : TJSONObject;
+    items_json : TJSONArray;
+    json : TJSONObject;
+    limit : Integer;
+    message : string;
+    next_after : string;
+    raw_after : string;
+    since_unix : Int64;
+begin
+    if UpperCase(request.Method) <> 'GET' then
+    begin
+        send_method_not_allowed(response, 'GET', request_id);
+        exit;
+    end;
+
+    raw_after := Trim(request.QueryFields.Values['after']);
+
+    if raw_after = '' then
+    begin
+        after_path := '';
+    end
+    else if nc_check_relative_path(raw_after, after_path, message) <>
+        nc_path_ok then
+    begin
+        nc_raise_error(nc_error_bad_request, message, 400);
+    end;
+
+    limit := nc_query_integer(request, 'limit', 500, 1, 1000);
+    since_unix := nc_query_int64(request, 'since_unix', 0, 0, High(Int64));
+    guard := Tnc_request_auth_guard.create(context);
+    items_json := TJSONArray.Create;
+    json := TJSONObject.Create;
+    try
+        entries := f_library.list_tombstones_after(after_path, limit,
+            since_unix, @guard.filter_tombstone, next_after, has_more);
+
+        for index := 0 to Length(entries) - 1 do
+        begin
+            item_json := TJSONObject.Create;
+            item_json.Add('path', entries[index].relative_path);
+
+            if entries[index].kind = nc_tombstone_directory then
+            begin
+                item_json.Add('entry_type', 'directory');
+            end
+            else
+            begin
+                item_json.Add('entry_type', 'file');
+                item_json.Add('size', entries[index].file_size);
+
+                if entries[index].content_hash <> '' then
+                begin
+                    item_json.Add('sha256', entries[index].content_hash);
+                end;
+
+                if entries[index].file_id <> '' then
+                begin
+                    item_json.Add('file_id', entries[index].file_id);
+                end;
+
+                if (entries[index].moved_to <> '') and
+                    nc_auth_path_allowed(context, entries[index].moved_to,
+                    false) then
+                begin
+                    item_json.Add('moved_to', entries[index].moved_to);
+                end;
+            end;
+
+            item_json.Add('deleted_unix', entries[index].deleted_unix);
+            items_json.Add(item_json);
+        end;
+
+        json.Add('ok', true);
+        json.Add('after', after_path);
+        json.Add('next_after', next_after);
+        json.Add('has_more', has_more);
+        json.Add('retention_days', f_library.tombstone_retention_days);
+        json.Add('purged_before_unix', f_library.tombstones_purged_before_unix);
+        json.Add('tombstones', items_json);
+        items_json := nil;
+        send_json(response, 200, json.AsJSON);
+    finally
+        items_json.Free;
+        json.Free;
+        guard.Free;
     end;
 end;
 
@@ -3606,8 +3795,13 @@ procedure Tnc_http_server.handle_directory_delete(
     var response : TFPHTTPConnectionResponse; request_id : string;
     const context : Tnc_auth_context);
 var
+    deleted_directories : Integer;
+    deleted_files : Integer;
+    guard : Tnc_request_auth_guard;
     json : TJSONObject;
     normalized_path : string;
+    raw_recursive : string;
+    recursive : Boolean;
 begin
     if UpperCase(request.Method) <> 'DELETE' then
     begin
@@ -3617,12 +3811,55 @@ begin
 
     normalized_path := normalized_request_path(request, 'path');
     require_path_access(context, normalized_path, true);
-    f_library.delete_live_directory(normalized_path);
+    raw_recursive := LowerCase(Trim(request.QueryFields.Values['recursive']));
+
+    if (raw_recursive = '') or (raw_recursive = '0') or
+        (raw_recursive = 'false') then
+    begin
+        recursive := false;
+    end
+    else if (raw_recursive = '1') or (raw_recursive = 'true') then
+    begin
+        recursive := true;
+    end
+    else
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'Query parameter recursive must be 0, 1, true, or false.', 400);
+    end;
+
+    deleted_files := 0;
+    deleted_directories := 0;
+
+    if recursive then
+    begin
+        guard := Tnc_request_auth_guard.create(context);
+        try
+            f_library.delete_live_directory_recursive(normalized_path,
+                f_config.max_list_entries, @guard.require_write,
+                deleted_files, deleted_directories);
+        finally
+            guard.Free;
+        end;
+    end
+    else
+    begin
+        f_library.delete_live_directory(normalized_path);
+    end;
+
     json := TJSONObject.Create;
     try
         json.Add('ok', true);
         json.Add('path', normalized_path);
         json.Add('deleted', true);
+
+        if recursive then
+        begin
+            json.Add('recursive', true);
+            json.Add('deleted_files', deleted_files);
+            json.Add('deleted_directories', deleted_directories);
+        end;
+
         send_json(response, 200, json.AsJSON);
     finally
         json.Free;
@@ -3899,7 +4136,14 @@ procedure Tnc_http_server.handle_file_move(var request : TFPHTTPConnectionReques
     var response : TFPHTTPConnectionResponse; request_id : string;
     const context : Tnc_auth_context);
 var
+    expected_hash : string;
+    field_hash : string;
     json : TJSONObject;
+    moved_file_id : string;
+    moved_hash : string;
+    moved_size : Int64;
+    raw_if_match : string;
+    raw_if_none_match : string;
     source_path : string;
     target_path : string;
 begin
@@ -3909,17 +4153,83 @@ begin
         exit;
     end;
 
+    raw_if_match := Trim(request.GetFieldByName('If-Match'));
+    raw_if_none_match := Trim(request.GetFieldByName('If-None-Match'));
+
+    if raw_if_none_match <> '' then
+    begin
+        nc_raise_error(nc_error_bad_request,
+            'If-None-Match is not supported for file move.', 400);
+    end;
+
+    expected_hash := '';
+
+    if raw_if_match <> '' then
+    begin
+        if (Length(raw_if_match) >= 2) and
+            SameText(Copy(raw_if_match, 1, 2), 'W/') then
+        begin
+            nc_raise_error(nc_error_bad_request,
+                'Weak entity tags are not supported in If-Match.', 400);
+        end;
+
+        expected_hash := LowerCase(nc_strip_etag(raw_if_match));
+
+        if (expected_hash <> '*') and
+            (not nc_is_sha256_hex(expected_hash)) then
+        begin
+            nc_raise_error(nc_error_bad_request,
+                'If-Match must contain a hexadecimal SHA-256 value or *.',
+                400);
+        end;
+    end;
+
+    field_hash := LowerCase(Trim(
+        request.ContentFields.Values['expected_source_hash']));
+
+    if field_hash = '' then
+    begin
+        field_hash := LowerCase(Trim(
+            request.QueryFields.Values['expected_source_hash']));
+    end;
+
+    if field_hash <> '' then
+    begin
+        if (field_hash <> '*') and (not nc_is_sha256_hex(field_hash)) then
+        begin
+            nc_raise_error(nc_error_bad_request,
+                'expected_source_hash must contain a hexadecimal SHA-256 value or *.',
+                400);
+        end;
+
+        if (expected_hash <> '') and (expected_hash <> field_hash) then
+        begin
+            nc_raise_error(nc_error_bad_request,
+                'If-Match and expected_source_hash do not match.', 400);
+        end;
+
+        expected_hash := field_hash;
+    end;
+
     source_path := normalized_request_path(request, 'source_path', true);
     target_path := normalized_request_path(request, 'target_path', true);
     require_path_access(context, source_path, true);
     require_path_access(context, target_path, true);
-    f_library.move_live_file(source_path, target_path);
+    f_library.move_live_file_checked(source_path, target_path, expected_hash,
+        moved_size, moved_hash, moved_file_id);
     json := TJSONObject.Create;
     try
         json.Add('ok', true);
         json.Add('source_path', source_path);
         json.Add('target_path', target_path);
-        json.Add('sha256', f_library.file_hash(target_path));
+        json.Add('size', moved_size);
+        json.Add('sha256', moved_hash);
+
+        if moved_file_id <> '' then
+        begin
+            json.Add('file_id', moved_file_id);
+        end;
+
         send_json(response, 200, json.AsJSON);
     finally
         json.Free;
@@ -4281,6 +4591,8 @@ procedure Tnc_http_server.handle_web_delete_entry(
     var response : TFPHTTPConnectionResponse;
     const context : Tnc_auth_context);
 var
+    deleted_directories : Integer;
+    deleted_files : Integer;
     directory_path : string;
     entry_kind : string;
     lang : string;
@@ -4307,7 +4619,21 @@ begin
     end
     else if entry_kind = 'directory' then
     begin
-        f_library.delete_live_directory(normalized_path);
+        if request.ContentFields.Values['recursive'] = '1' then
+        begin
+            with Tnc_request_auth_guard.create(context) do
+            try
+                f_library.delete_live_directory_recursive(normalized_path,
+                    f_config.max_list_entries, @require_write,
+                    deleted_files, deleted_directories);
+            finally
+                Free;
+            end;
+        end
+        else
+        begin
+            f_library.delete_live_directory(normalized_path);
+        end;
     end
     else
     begin
@@ -4724,6 +5050,10 @@ begin
             begin
                 handle_changes(request, response, request_id, context);
             end
+            else if (path = '/api/v1/tombstones') then
+            begin
+                handle_tombstones_list(request, response, request_id, context);
+            end
             else if (path = '/api/v1/uploads/start') then
             begin
                 handle_upload_start(request, response, request_id,
@@ -5029,6 +5359,7 @@ var
     swept_bytes : Int64;
     swept_expired : Int64;
     swept_orphans : Int64;
+    swept_tombstones : Int64;
     upload_maintenance : Tnc_upload_maintenance_status;
 begin
     if not publish_readiness then
@@ -5050,6 +5381,23 @@ begin
         on err : Exception do
         begin
             f_logger.warn('Unable to save the file hash index: ' + err.Message);
+        end;
+    end;
+
+    try
+        f_library.flush_tombstones(true);
+        f_library.run_tombstone_maintenance(false, swept_tombstones);
+
+        if swept_tombstones > 0 then
+        begin
+            f_logger.info(Format(
+                'Periodic tombstone maintenance swept %d expired tombstone(s).',
+                [swept_tombstones]));
+        end;
+    except
+        on err : Exception do
+        begin
+            f_logger.warn('Unable to maintain path tombstones: ' + err.Message);
         end;
     end;
 
@@ -5127,6 +5475,7 @@ begin
     {$ENDIF}
     f_library := Tnc_file_library.create(f_config.library_path);
     f_library.default_version_count := f_config.default_version_count;
+    f_library.tombstone_retention_days := f_config.tombstone_retention_days;
     f_library.initialize;
     { Keep Web multipart temporary files private to the library and on the
       same volume; each request deletes its own files. }

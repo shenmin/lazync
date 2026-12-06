@@ -104,6 +104,10 @@ type
             attempts : Integer; retry_delay_ms : QWord;
             is_conflict : Boolean; const error_message : string;
             const signature : string; const remote_hash : string = '');
+        procedure mark_ignored(const relative_path : string;
+            kind : Tnc_work_item_kind; total_bytes : Int64;
+            const error_message : string; const signature : string;
+            const remote_hash : string = '');
         procedure complete_path(const relative_path : string);
         procedure clear_if_queued_delete(const relative_path : string);
         function should_skip_version(const relative_path : string;
@@ -1009,6 +1013,34 @@ begin
             entry.value.remote_hash := LowerCase(remote_hash);
         end;
 
+        bump_revision_unlocked(true);
+    finally
+        f_lock.Release;
+    end;
+end;
+
+procedure Tnc_work_queue.mark_ignored(const relative_path : string;
+    kind : Tnc_work_item_kind; total_bytes : Int64;
+    const error_message : string; const signature : string;
+    const remote_hash : string);
+var
+    entry : Tnc_work_item_entry;
+begin
+    f_lock.Acquire;
+    try
+        entry := Tnc_work_item_entry(ensure_item_unlocked(relative_path, kind));
+        set_state_unlocked(entry, nc_work_ignored);
+
+        if total_bytes >= 0 then
+        begin
+            entry.value.total_bytes := total_bytes;
+        end;
+
+        entry.value.retry_at_unix := 0;
+        entry.value.updated_unix := nc_now_unix;
+        entry.value.error_message := nc_sanitize_single_line(error_message);
+        entry.value.signature := signature;
+        entry.value.remote_hash := LowerCase(Trim(remote_hash));
         bump_revision_unlocked(true);
     finally
         f_lock.Release;

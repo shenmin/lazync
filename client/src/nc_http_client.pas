@@ -43,7 +43,8 @@ type
             response_target : TStream = nil;
             response_limit : Int64 = -1; range_start : Int64 = -1;
             expected_response_hash : string = '';
-            range_length : Int64 = -1) : Tnc_http_result;
+            range_length : Int64 = -1;
+            mime_type : string = '') : Tnc_http_result;
         function find_ca_file : string;
         procedure apply_socket_timeouts(sender : TObject);
     public
@@ -67,6 +68,9 @@ type
             expected_content_hash : string;
             timeout_ms : Integer) : Tnc_http_result;
         function post_json(url : string; content : RawByteString;
+            timeout_ms : Integer) : Tnc_http_result;
+        function post_form(url : string; content : RawByteString;
+            expected_current_hash : string;
             timeout_ms : Integer) : Tnc_http_result;
         function put_stream(url : string; input_stream : TStream;
             content_hash : string; expected_current_hash : string;
@@ -574,7 +578,7 @@ function Tnc_http_client.execute_request(method : string; url : string;
     timeout_ms : Integer; contains_credentials : Boolean;
     response_target : TStream; response_limit : Int64;
     range_start : Int64; expected_response_hash : string;
-    range_length : Int64) : Tnc_http_result;
+    range_length : Int64; mime_type : string) : Tnc_http_result;
 var
     attempt : Integer;
     attempt_timed_out : Boolean;
@@ -897,7 +901,11 @@ begin
                     input_stream.Position := input_start_pos;
                     http.InputStream := input_stream;
 
-                    if method = 'POST' then
+                    if mime_type <> '' then
+                    begin
+                        http.MimeType := mime_type;
+                    end
+                    else if method = 'POST' then
                     begin
                         http.MimeType := 'application/json; charset=utf-8';
                     end
@@ -911,7 +919,7 @@ begin
                     begin
                         http.Headers.Add('If-None-Match: *');
                     end
-                    else if (method = 'PUT') and
+                    else if ((method = 'PUT') or (method = 'POST')) and
                         (expected_current_hash <> '') then
                     begin
                         http.Headers.Add('If-Match: "' +
@@ -1087,6 +1095,9 @@ begin
 
                     if must_close_after or (not response_framed) or
                         (Pos('close', connection_header) > 0) or
+                        ((http.Headers.Count > 0) and
+                        (Pos('HTTP/1.0', UpperCase(Trim(http.Headers[0]))) = 1) and
+                        (Pos('keep-alive', connection_header) = 0)) or
                         (http.Sock.Socket = INVALID_SOCKET) then
                     begin
                         close_connection;
@@ -1465,6 +1476,41 @@ begin
     try
         result := execute_request('POST', url, input_stream, '', timeout_ms,
             true);
+    finally
+        input_stream.Free;
+    end;
+end;
+
+function Tnc_http_client.post_form(url : string; content : RawByteString;
+    expected_current_hash : string; timeout_ms : Integer) : Tnc_http_result;
+var
+    input_stream : TStringStream;
+    normalized_expected : string;
+begin
+    nc_reset_http_result(result);
+    normalized_expected := LowerCase(Trim(expected_current_hash));
+
+    if Length(content) > 65536 then
+    begin
+        result.error_code := 'request_too_large';
+        result.error_message := 'Form request exceeds the allowed size.';
+        exit;
+    end;
+
+    if (normalized_expected <> '') and (normalized_expected <> '*') and
+        (not nc_is_sha256_hex(normalized_expected)) then
+    begin
+        result.error_code := 'invalid_expected_hash';
+        result.error_message :=
+            'Expected current hash must be a hexadecimal SHA-256 value.';
+        exit;
+    end;
+
+    input_stream := TStringStream.Create(string(content));
+    try
+        result := execute_request('POST', url, input_stream,
+            normalized_expected, timeout_ms, false, nil, -1, -1, '', -1,
+            'application/x-www-form-urlencoded');
     finally
         input_stream.Free;
     end;
